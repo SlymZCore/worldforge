@@ -1,0 +1,19 @@
+# Compiled by `world-app/build.rs` for the graphics card, never on its own.
+[package]
+name = "world-kernel"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+world-render = { path = "../world-render", features = ["kernel"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

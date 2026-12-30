@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/world-core",
+    "crates/world-sim",
+    "crates/world-render",
+    "crates/world-app",
+]
+exclude = ["crates/world-kernel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tiny_http = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2
+
+# Prepares the code of the graphics card
+[profile.release.build-override]
+opt-level = 3

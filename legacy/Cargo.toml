@@ -1,0 +1,20 @@
+[package]
+name = "aethelforge"
+version = "2.0.0"
+edition = "2021"
+description = "Générateur et éditeur de cartes de mondes 2D en Rust (inspiré de planetgen, multithread Rayon)"
+
+[dependencies]
+rayon = "1.10"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tiny_http = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 3

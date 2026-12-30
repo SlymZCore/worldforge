@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WorldForge — Phase 4 • Biomes &amp; Surface</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>WorldForge</h1>
+        <span class="subtitle">Phase 4 • Climats, Biomes &amp; Couches de surface</span>
+      </div>
+    </div>
+
+    <div class="layer-tabs" id="layerTabs">
+      <button class="tab active" data-layer="physical">Physique</button>
+      <button class="tab" data-layer="elevation">Hypsométrie</button>
+      <button class="tab" data-layer="plates">Plaques</button>
+      <button class="tab" data-layer="geology">Roches</button>
+      <button class="tab" data-layer="winds">Vents</button>
+      <button class="tab" data-layer="pressure">Pression</button>
+      <button class="tab" data-layer="currents">Courants</button>
+      <button class="tab" data-layer="sst">Mer (SST)</button>
+      <button class="tab" data-layer="temperature">Température</button>
+      <button class="tab" data-layer="moisture">Humidité</button>
+      <button class="tab" data-layer="koppen">Climats</button>
+      <button class="tab" data-layer="biomes">Biomes</button>
+      <button class="tab" data-layer="vegetation">Végétation</button>
+      <button class="tab" data-layer="soils">Sols</button>
+      <button class="tab" data-layer="cryosphere">Neige &amp; gel</button>
+      <button class="tab" data-layer="reefs">Récifs</button>
+      <button class="tab" data-layer="precipitation">Pluie</button>
+      <button class="tab" data-layer="thermal_range">Amplitude</button>
+      <button class="tab" data-layer="hydrology">Hydrologie</button>
+      <button class="tab" data-layer="erosion">Érosion</button>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnReload" class="btn-secondary" title="Applique les modifications sans fermer la fenêtre">⟳ Recharger</button>
+      <button id="btnSection" class="btn-secondary" title="Coupe du sous-sol au centre de la vue, de gauche à droite de l'écran">Coupe géologique</button>
+      <button id="btnSketch" class="btn-primary" title="Dessiner les continents et les montagnes, puis générer le monde qui leur ressemble">Dessiner</button>
+      <button id="btnFlatMap" class="btn-primary">Carte à plat</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Controls Panel -->
+    <aside class="panel panel-left">
+      <section class="card sketch-card hidden" id="sketchCard">
+        <h2>Monde dessiné</h2>
+        <p>Les terres et les montagnes suivent ton croquis. Une autre graine en donne une autre version.</p>
+        <div class="row-inline">
+          <button id="btnEditSketch" class="btn-primary">Modifier le croquis</button>
+          <button id="btnDropSketch" class="btn-secondary" title="Oublie le croquis de ce monde ; ton dessin reste dans « Dessiner »">Revenir au hasard</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Préréglage &amp; Graine</h2>
+        <div class="field">
+          <label for="presetSelect">Archétype planétaire</label>
+          <select id="presetSelect"></select>
+        </div>
+        <div class="field">
+          <label for="seedInput">Graine (Seed)</label>
+          <div class="row-inline">
+            <input id="seedInput" type="text" value="terra-001" />
+            <button id="btnRandomSeed" class="btn-secondary" title="Nouvelle graine aléatoire">Aléatoire</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="subdivSelect">Résolution sphérique</label>
+          <select id="subdivSelect">
+            <option value="4">Niveau 4 — 2 562 cellules (ultra-rapide)</option>
+            <option value="5">Niveau 5 — 10 242 cellules (rapide)</option>
+            <option value="6">Niveau 6 — 40 962 cellules (standard)</option>
+            <option value="7" selected>Niveau 7 — 163 842 cellules (haute déf. — défaut)</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>1. Tectonique (Phase 1)</h2>
+        <div class="field">
+          <div class="label-row">
+            <label for="plateCount">Nombre de plaques</label>
+            <span class="val" id="plateCountVal">14</span>
+          </div>
+          <input id="plateCount" type="range" min="4" max="30" step="1" value="14" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="contRatio">Plaques portant un continent</label>
+            <span class="val" id="contRatioVal">38%</span>
+          </div>
+          <input id="contRatio" type="range" min="0.15" max="0.80" step="0.01" value="0.38" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="supercontinentCycle">Cycle de Wilson (Regroupement)</label>
+            <span class="val" id="supercontinentCycleVal">35%</span>
+          </div>
+          <input id="supercontinentCycle" type="range" min="0.0" max="1.0" step="0.05" value="0.35" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="driftMyr">Dérive tectonique (Ma)</label>
+            <span class="val" id="driftMyrVal">80 Ma</span>
+          </div>
+          <input id="driftMyr" type="range" min="0" max="250" step="10" value="80" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="hotspotCount">Points chauds (Volcans)</label>
+            <span class="val" id="hotspotCountVal">6</span>
+          </div>
+          <input id="hotspotCount" type="range" min="0" max="16" step="1" value="6" />
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>2. Relief &amp; Océans</h2>
+        <div class="field">
+          <div class="label-row">
+            <label for="radiusKm">Rayon de la planète</label>
+            <span class="val" id="radiusKmVal">6 371 km</span>
+          </div>
+          <input id="radiusKm" type="range" min="1500" max="15000" step="1" value="6371" />
+        </div>
+        <div class="field">
+          <label for="radiusPreset">Taille de référence</label>
+          <select id="radiusPreset">
+            <option value="">Personnalisée</option>
+            <option value="1737">Lune — 1 737 km</option>
+            <option value="3390">Mars — 3 390 km</option>
+            <option value="6371" selected>Terre — 6 371 km</option>
+            <option value="10000">Super-Terre — 10 000 km</option>
+          </select>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="landFraction">Part des terres émergées</label>
+            <span class="val" id="landFractionVal">30%</span>
+          </div>
+          <input id="landFraction" type="range" min="0.08" max="0.80" step="0.01" value="0.30" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="orogenyStrength">Intensité orogénique</label>
+            <span class="val" id="orogenyStrengthVal">1.00</span>
+          </div>
+          <input id="orogenyStrength" type="range" min="0.0" max="2.0" step="0.05" value="1.00" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="reliefRoughness">Rugosité du relief</label>
+            <span class="val" id="reliefRoughnessVal">0.65</span>
+          </div>
+          <input id="reliefRoughness" type="range" min="0.1" max="1.4" step="0.05" value="0.65" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="erosionStrength">Érosion (Intensité globale)</label>
+            <span class="val" id="erosionStrengthVal">100%</span>
+          </div>
+          <input id="erosionStrength" type="range" min="0" max="2" step="0.05" value="1.0" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="erosionGlacial">Glaciers (Fjords &amp; Vallées en U)</label>
+            <span class="val" id="erosionGlacialVal">100%</span>
+          </div>
+          <input id="erosionGlacial" type="range" min="0" max="2" step="0.05" value="1.0" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="erosionThermal">Éboulis (Gel &amp; Pentes)</label>
+            <span class="val" id="erosionThermalVal">100%</span>
+          </div>
+          <input id="erosionThermal" type="range" min="0" max="2" step="0.05" value="1.0" />
+        </div>
+        <div class="field">
+          <label for="couplingPasses">Couplage pluie ↔ relief</label>
+          <select id="couplingPasses">
+            <option value="1">1 passe (plus rapide)</option>
+            <option value="2" selected>2 passes (plus précis)</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>3. Atmosphère &amp; Vents (Phase 2)</h2>
+        <div class="field">
+          <div class="label-row">
+            <label for="rotationHours">Période de rotation (Coriolis)</label>
+            <span class="val" id="rotationHoursVal">24 h</span>
+          </div>
+          <input id="rotationHours" type="range" min="6" max="120" step="2" value="24" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="seasonPhase">Saison (ZCIT &amp; Moussons)</label>
+            <span class="val" id="seasonPhaseVal">Équinoxe</span>
+          </div>
+          <input id="seasonPhase" type="range" min="-1.0" max="1.0" step="0.1" value="0.0" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="pressureContrast">Dynamique des vents</label>
+            <span class="val" id="pressureContrastVal">100%</span>
+          </div>
+          <input id="pressureContrast" type="range" min="0.4" max="2.0" step="0.05" value="1.0" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="orographicStrength">Effet orographique (Pluie / Ombre)</label>
+            <span class="val" id="orographicStrengthVal">100%</span>
+          </div>
+          <input id="orographicStrength" type="range" min="0.0" max="2.0" step="0.05" value="1.0" />
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>4. Climat &amp; Planète</h2>
+        <div class="field">
+          <div class="label-row">
+            <label for="axialTilt">Inclinaison axiale</label>
+            <span class="val" id="axialTiltVal">23.4°</span>
+          </div>
+          <input id="axialTilt" type="range" min="0" max="55" step="0.5" value="23.4" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="tempOffset">Décalage thermique</label>
+            <span class="val" id="tempOffsetVal">+0.0 °C</span>
+          </div>
+          <input id="tempOffset" type="range" min="-20" max="20" step="0.5" value="0" />
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="moistureScale">Humidité globale</label>
+            <span class="val" id="moistureScaleVal">100%</span>
+          </div>
+          <input id="moistureScale" type="range" min="0.2" max="2.0" step="0.05" value="1.0" />
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center 3D Globe Viewport -->
+    <section class="viewport">
+      <canvas id="globeCanvas"></canvas>
+      <div class="lod-hud" id="lodHud">
+        <span id="lodAlt">Altitude : —</span>
+        <span class="sep">•</span>
+        <span id="lodLevel">LoD : 0</span>
+        <span class="sep">•</span>
+        <span id="lodRes">~— km/px</span>
+        <span class="sep">•</span>
+        <span id="lodTilt">Inclinaison : 0°</span>
+        <span class="sep">•</span>
+        <span id="lodTiles">Tuiles : 0</span>
+      </div>
+      <div class="plates-legend hidden" data-legend="plates">
+        <div class="legend-title">Légende Tectonique</div>
+        <div class="legend-grid">
+          <span><i style="background:#b89668"></i>Continent</span>
+          <span><i style="background:#1e4472"></i>Océan</span>
+          <span><i style="background:#ef4444"></i>Collision</span>
+          <span><i style="background:#8b5cf6"></i>Fosse (Subd.)</span>
+          <span><i style="background:#f97316"></i>Arc / Cordillère</span>
+          <span><i style="background:#22d3ee"></i>Dorsale</span>
+          <span><i style="background:#eab308"></i>Rift cont.</span>
+          <span><i style="background:#a3e635"></i>Transformante</span>
+          <span><i style="background:#fef08a"></i>Point chaud</span>
+        </div>
+      </div>
+      <div class="plates-legend hidden" data-legend="hydrology">
+        <div class="legend-title">Hydrologie</div>
+        <div class="legend-grid">
+          <span><i style="background:rgb(150,206,238)"></i>Ordre 1 (ruisseau)</span>
+          <span><i style="background:rgb(92,166,226)"></i>Ordre 2</span>
+          <span><i style="background:rgb(40,112,206)"></i>Ordre 3</span>
+          <span><i style="background:rgb(18,44,140)"></i>Ordre 5 et +</span>
+          <span><i style="background:rgb(26,94,166)"></i>Lac</span>
+          <span><i style="background:rgb(148,186,214)"></i>Lac salé / gelé</span>
+          <span><i style="background:rgb(255,252,246)"></i>Désert de sel</span>
+          <span><i style="background:rgb(112,146,74)"></i>Plaine alluviale</span>
+          <span><i style="background:rgb(40,150,96)"></i>Delta</span>
+          <span><i style="background:rgb(150,196,226)"></i>Vallée glaciaire</span>
+          <span><i style="background:rgb(104,126,206)"></i>Côte à fjords</span>
+          <span><i style="background:rgb(214,200,172)"></i>Bassins versants</span>
+        </div>
+      </div>
+      <div class="plates-legend hidden" data-legend="precipitation">
+        <div class="legend-title">Pluie annuelle</div>
+        <div class="legend-grid">
+          <span><i style="background:rgb(222,190,132)"></i>0 mm</span>
+          <span><i style="background:rgb(226,214,150)"></i>250 mm</span>
+          <span><i style="background:rgb(150,196,122)"></i>600 mm</span>
+          <span><i style="background:rgb(62,160,132)"></i>1 200 mm</span>
+          <span><i style="background:rgb(34,104,168)"></i>2 200 mm</span>
+          <span><i style="background:rgb(62,44,138)"></i>3 600 mm</span>
+        </div>
+      </div>
+      <div class="plates-legend hidden" data-legend="thermal_range">
+        <div class="legend-title">Écart été – hiver</div>
+        <div class="legend-grid">
+          <span><i style="background:rgb(28,60,110)"></i>0 °C</span>
+          <span><i style="background:rgb(52,138,160)"></i>8 °C</span>
+          <span><i style="background:rgb(150,200,140)"></i>18 °C</span>
+          <span><i style="background:rgb(244,206,98)"></i>30 °C</span>
+          <span><i style="background:rgb(224,104,56)"></i>42 °C</span>
+          <span><i style="background:rgb(150,28,60)"></i>56 °C</span>
+        </div>
+      </div>
+      <div class="plates-legend hidden" data-legend="erosion">
+        <div class="legend-title">Érosion</div>
+        <div class="legend-grid">
+          <span><i style="background:rgb(86,24,120)"></i>−2 000 m</span>
+          <span><i style="background:rgb(70,96,190)"></i>−600 m</span>
+          <span><i style="background:rgb(168,198,214)"></i>−50 m</span>
+          <span><i style="background:rgb(232,230,222)"></i>Inchangé</span>
+          <span><i style="background:rgb(232,196,120)"></i>+125 m</span>
+          <span><i style="background:rgb(176,92,34)"></i>+2 000 m</span>
+        </div>
+      </div>
+      <div class="plates-legend cut-legend hidden" id="cutLegend">
+        <div class="legend-title">Intérieur (croûte épaissie)</div>
+        <div class="legend-grid" style="grid-template-columns:auto">
+          <span><i style="background:rgb(186,164,152)"></i>Croûte continentale (~35 km)</span>
+          <span><i style="background:rgb(82,88,86)"></i>Croûte océanique (~7 km)</span>
+          <span><i style="background:rgb(112,128,72)"></i>Manteau supérieur (péridotite)</span>
+          <span><i style="background:rgb(92,128,128)"></i>Zone de transition</span>
+          <span><i style="background:rgb(172,68,32)"></i>Manteau inférieur</span>
+          <span><i style="background:rgb(246,150,44)"></i>Noyau externe liquide</span>
+          <span><i style="background:rgb(255,240,186)"></i>Noyau interne solide</span>
+        </div>
+      </div>
+      <div class="hud-stack">
+      <div class="timeline-bar" id="lightBar">
+        <label class="timeline-label" for="sunSlider">Soleil</label>
+        <input id="sunSlider" type="range" min="2" max="75" step="0.5" value="36.8" title="Hauteur du soleil au-dessus de l'horizon, vue de près" />
+        <strong class="timeline-val" id="sunVal">37°</strong>
+        <button id="btnClouds" class="hud-btn active" title="Nuages">Nuages</button>
+        <button id="btnFog" class="hud-btn active" title="Brume des vallées et voiles d'air">Brume</button>
+        <label class="timeline-label" for="qualitySelect">Qualité</label>
+        <select id="qualitySelect" class="hud-select" title="Auto : selon la carte graphique, avec une image moins fine si elle devient trop lente">
+          <option value="auto">Auto</option>
+          <option value="high">Haute</option>
+          <option value="medium">Moyenne</option>
+          <option value="low">Basse</option>
+        </select>
+      </div>
+      <div class="timeline-bar" id="timelineBar">
+        <button id="btnPlayTime" class="hud-btn" title="Animer la dérive tectonique dans le temps">▶ Évolution</button>
+        <span class="timeline-label">Temps géologique :</span>
+        <input id="timelineSlider" type="range" min="0" max="250" step="10" value="80" />
+        <strong class="timeline-val" id="timelineVal">80 Ma</strong>
+        <button class="hud-btn timeline-jump" data-myr="0">0 Ma</button>
+        <button class="hud-btn timeline-jump" data-myr="120">120 Ma</button>
+        <button class="hud-btn timeline-jump" data-myr="250">250 Ma</button>
+      </div>
+      <div class="viewport-hud">
+        <button id="btnAutoRotate" class="hud-btn active">Rotation</button>
+        <button id="btnAxis" class="hud-btn" title="Axe de rotation incliné, équateur, tropiques et cercles polaires, avec le jour et la nuit de la saison">Axe</button>
+        <button id="btnRelief3D" class="hud-btn active">Relief 3D</button>
+        <button id="btnWindOverlay" class="hud-btn">Flux d'air</button>
+        <button id="btnCurrentOverlay" class="hud-btn">Courants</button>
+        <button id="btnSatellite" class="hud-btn active" title="Vu de loin, le monde prend les couleurs d'une image satellite (carte Physique)">Satellite</button>
+        <button id="btnWater" class="hud-btn active" title="Masquer l'eau pour explorer les fonds marins">Eau</button>
+        <button id="btnPlants" class="hud-btn active" title="Arbres, herbes et rochers, visibles près du sol">Végétation</button>
+        <button id="btnCutaway" class="hud-btn" title="Retire un quart de la planète pour montrer la croûte, le manteau et le noyau">Écorché</button>
+        <button id="btnWireframe" class="hud-btn">Maillage LoD</button>
+        <button id="btnResetCam" class="hud-btn" title="Réinitialiser l'orientation de la caméra (touche R)">Reset Caméra</button>
+      </div>
+      </div>
+      <div id="statusToast" class="toast hidden">Génération…</div>
+    </section>
+
+    <!-- Right Telemetry & Inspector Panel -->
+    <aside class="panel panel-right">
+      <section class="card">
+        <h2>Fiche Planétaire</h2>
+        <div class="stats-grid" id="statsGrid">
+          <div class="stat"><span>Cellules</span><strong id="statCells">—</strong></div>
+          <div class="stat"><span>Résolution</span><strong id="statRes">—</strong></div>
+          <div class="stat"><span>Rayon</span><strong id="statRadius">—</strong></div>
+          <div class="stat"><span>Superficie</span><strong id="statArea">—</strong></div>
+          <div class="stat"><span>Terres</span><strong id="statLand">—</strong></div>
+          <div class="stat"><span>Temp. moy.</span><strong id="statTemp">—</strong></div>
+          <div class="stat"><span>Altitude min</span><strong id="statMinElev">—</strong></div>
+          <div class="stat"><span>Altitude max</span><strong id="statMaxElev">—</strong></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Pipeline en Cache</h2>
+          <span class="total-ms" id="statTotalMs">— ms</span>
+        </div>
+        <div class="pipeline-list" id="pipelineList"></div>
+      </section>
+
+      <section class="card">
+        <h2>Inspecteur de Cellule</h2>
+        <div id="probeContent" class="probe-empty">
+          Clique sur le globe pour inspecter l'altitude, la plaque tectonique, le climat et le biome d'un point.
+        </div>
+      </section>
+      <section class="card">
+        <h2>Commandes</h2>
+        <p class="hud-hint">Clic gauche : déplacer<br />Clic droit ou Maj : incliner &amp; regarder l'horizon<br />Flèches : avancer dans les vallées<br />Molette : zoom jusqu'au sol (~5 m)<br />Double-clic : zoomer vers ce point</p>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Flat Map Export Modal -->
+  <div id="flatMapModal" class="modal hidden">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2>Carte à plat de la planète</h2>
+        <button id="btnCloseModal" class="btn-icon">✕</button>
+      </div>
+      <div class="modal-controls">
+        <div class="field-inline">
+          <label for="flatProj">Projection</label>
+          <select id="flatProj">
+            <option value="robinson" selected>Robinson (Atlas)</option>
+            <option value="equirectangular">Équirectangulaire (Lat/Lon)</option>
+            <option value="mollweide">Mollweide (Équivalente)</option>
+          </select>
+        </div>
+        <div class="field-inline">
+          <label for="flatLayer">Couche</label>
+          <select id="flatLayer">
+            <option value="physical" selected>Physique</option>
+            <option value="elevation">Hypsométrie</option>
+            <option value="plates">Plaques tectoniques</option>
+            <option value="geology">Roches (Géologie)</option>
+            <option value="winds">Vents &amp; Courants aériens</option>
+            <option value="pressure">Pression (Isobares hPa)</option>
+            <option value="currents">Courants marins</option>
+            <option value="sst">Température de la mer &amp; Banquise</option>
+            <option value="temperature">Température</option>
+            <option value="moisture">Humidité</option>
+            <option value="koppen">Climats (Köppen-Geiger)</option>
+            <option value="biomes">Biomes</option>
+            <option value="vegetation">Couvert végétal</option>
+            <option value="soils">Types de sol</option>
+            <option value="cryosphere">Neige, Pergélisol &amp; Banquise</option>
+            <option value="reefs">Récifs coralliens</option>
+            <option value="precipitation">Pluie annuelle (mm)</option>
+            <option value="thermal_range">Amplitude thermique annuelle</option>
+            <option value="hydrology">Hydrologie &amp; Bassins versants</option>
+            <option value="erosion">Érosion &amp; Dépôts</option>
+          </select>
+        </div>
+        <div class="field-inline">
+          <label for="flatRes">Résolution</label>
+          <select id="flatRes">
+            <option value="1600x800">1600 × 800 (Rapide)</option>
+            <option value="2048x1024" selected>2048 × 1024 (2K)</option>
+            <option value="4096x2048">4096 × 2048 (4K)</option>
+          </select>
+        </div>
+        <button id="btnRenderFlat" class="btn-primary">Générer</button>
+        <a id="btnDownloadFlat" class="btn-secondary" download="worldforge-map.png">Télécharger PNG</a>
+      </div>
+      <div class="modal-preview">
+        <div id="flatLoading" class="flat-loading hidden">Projection en cours…</div>
+        <img id="flatPreviewImg" alt="Carte à plat générée" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Sketch of a world -->
+  <div id="sketchModal" class="modal hidden">
+    <div class="modal-backdrop" id="sketchBackdrop"></div>
+    <div class="modal-dialog sketch-dialog" role="dialog" aria-modal="true" aria-labelledby="sketchTitle" tabindex="-1">
+      <div class="modal-header">
+        <h2 id="sketchTitle">Dessiner un monde</h2>
+        <button id="btnCloseSketch" class="btn-icon" aria-label="Fermer" title="Fermer (Échap) : le dessin est gardé">✕</button>
+      </div>
+      <div class="sketch-bar">
+        <div class="sketch-group" role="group" aria-label="Couleurs">
+          <button class="swatch" data-zone="l" title="Plaines et collines ; les côtes seront découpées en golfes et en caps"><i></i>Terre</button>
+          <button class="swatch" data-zone="m" title="Une chaîne de montagnes, plus haute au milieu du trait"><i></i>Montagnes</button>
+          <button class="swatch" data-zone="a" title="Des îles de toutes tailles, dispersées dans une mer peu profonde"><i></i>Archipel</button>
+          <button class="swatch" data-zone="t" title="Une fosse au fond de l'océan, là où une plaque plonge sous une autre"><i></i>Fosse</button>
+          <button class="swatch" data-zone="w" title="L'océan, couleur du papier : sert aussi de gomme"><i></i>Océan</button>
+        </div>
+        <div class="sketch-group" role="group" aria-label="Outils">
+          <button class="swatch" data-tool="brush" title="Peindre en gardant le bouton de la souris appuyé">Pinceau</button>
+          <button class="swatch" data-tool="lasso" title="Tracer le contour d'une forme : elle se remplit quand on relâche la souris">Contour rempli</button>
+        </div>
+        <div class="sketch-slider" title="Largeur du trait sur la planète, propre à chaque couleur">
+          <label for="sketchSize">Taille</label>
+          <input id="sketchSize" type="range" min="100" max="3000" step="50" value="1500" />
+          <span class="val" id="sketchSizeVal">1 500 km</span>
+        </div>
+        <div class="sketch-group">
+          <button id="btnSketchUndo" class="swatch" title="Annuler (Ctrl+Z)" aria-label="Annuler">↶</button>
+          <button id="btnSketchRedo" class="swatch" title="Rétablir (Ctrl+Y)" aria-label="Rétablir">↷</button>
+          <button id="btnSketchClear" class="swatch">Tout effacer</button>
+          <button id="btnSketchWorld" class="swatch" title="Remplace le dessin par les continents et les montagnes du monde affiché">Partir du monde actuel</button>
+        </div>
+      </div>
+      <div class="sketch-stage">
+        <canvas id="sketchCanvas" width="1024" height="512"></canvas>
+        <canvas id="sketchOverlay" aria-label="Carte à dessiner"></canvas>
+      </div>
+      <div class="sketch-bar sketch-foot">
+        <p>Ton dessin est respecté, le reste (relief, fleuves, îles volcaniques) naît tout seul. Les bords gauche et droit se touchent. La carte étire les pôles : le pinceau s'y élargit pour garder sa taille sur le globe.</p>
+        <div class="sketch-slider" title="À gauche, les côtes suivent le trait ; à droite, elles s'en écartent et d'autres reliefs apparaissent">
+          <label for="sketchFreedom">Fidélité au dessin</label>
+          <small>suit mon dessin</small>
+          <input id="sketchFreedom" type="range" min="0" max="1" step="0.05" value="0.25" />
+          <small>interprète librement</small>
+        </div>
+        <button id="btnSketchGenerate" class="btn-primary">Générer ce monde</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Geological section -->
+  <div id="sectionModal" class="modal hidden">
+    <div class="modal-backdrop" id="sectionBackdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2>Coupe géologique</h2>
+        <button id="btnCloseSection" class="btn-icon" aria-label="Fermer">✕</button>
+      </div>
+      <div class="modal-controls">
+        <div class="field-inline">
+          <label for="sectionLength">Longueur</label>
+          <select id="sectionLength">
+            <option value="2">2 km</option>
+            <option value="8">8 km</option>
+            <option value="30" selected>30 km</option>
+            <option value="120">120 km</option>
+            <option value="500">500 km</option>
+            <option value="2000">2 000 km</option>
+            <option value="8000">8 000 km</option>
+          </select>
+        </div>
+        <div class="field-inline">
+          <label for="sectionDepth">Profondeur</label>
+          <select id="sectionDepth">
+            <option value="" selected>Selon le relief</option>
+            <option value="3">3 km (strates)</option>
+            <option value="12">12 km (croûte supérieure)</option>
+            <option value="80">80 km (croûte et manteau)</option>
+            <option value="700">700 km (manteau supérieur)</option>
+          </select>
+        </div>
+        <span id="sectionNote" class="section-note"></span>
+      </div>
+      <div class="section-body">
+        <canvas id="sectionCanvas" width="720" height="360"></canvas>
+        <div id="sectionLegend" class="section-legend"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/materials.js"></script>
+  <script src="/light.js"></script>
+  <script src="/shadows.js"></script>
+  <script src="/displace.js"></script>
+  <script src="/app.js"></script>
+  <script src="/render.js"></script>
+  <script src="/water.js"></script>
+  <script src="/trees.js"></script>
+  <script src="/geology.js"></script>
+  <script src="/occlusion.js"></script>
+  <script src="/air.js"></script>
+  <script src="/clouds.js"></script>
+  <script src="/sketch.js"></script>
+</body>
+</html>

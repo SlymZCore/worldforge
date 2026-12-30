@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AethelForge Studio — Carte du Monde Géophysique & Éditeur (Rust)</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- Top Mode & Quick Tool Bar (planetgen dark studio header) -->
+  <header class="top-bar">
+    <div class="top-modes">
+      <span class="app-badge">🦀 Rust · Rayon</span>
+      <button class="mode-tab active" data-focus-section="sec-relief">Éditeur de monde</button>
+      <button class="mode-tab" data-focus-section="sec-manual">Sculpture manuelle</button>
+      <button class="mode-tab" data-focus-section="sec-fantasy">Régions Fantasy & Merveilles</button>
+    </div>
+
+    <div class="quick-tools">
+      <button class="qtool active" data-tool="navigate" title="Explorer la carte (Glisser / Molette)">🖐 Explorer</button>
+      <button class="qtool" data-tool="sculpt_land" title="Émerger un continent ou une île">🏝 Continent</button>
+      <button class="qtool" data-tool="sculpt_ocean" title="Creuser une mer, un golfe ou un détroit">🌊 Mer</button>
+      <button class="qtool" data-tool="sculpt_mountain" title="Élever une chaîne de montagnes">⛰ Montagnes</button>
+      <button class="qtool" data-tool="sculpt_canyon" title="Tailler un rift ou un canyon">⛏ Canyon</button>
+      <button class="qtool" data-tool="sculpt_flatten" title="Aplanir en bassin / plaine">〰 Plaine</button>
+      <button class="qtool" data-tool="paint_fantasy" title="Peindre un biome Fantasy régional">✨ Fantasy</button>
+      <button class="qtool" data-tool="place_wonder" title="Poser des Îles Volantes ou un Cataclysme">☁ Merveille</button>
+      <button class="qtool" data-tool="place_marker" title="Poser un nom de région, mer ou cité">📍 Nommer</button>
+      <span class="v-div"></span>
+      <button id="btnUndo" class="qtool" title="Annuler la dernière modification manuelle (Ctrl+Z)">↩ Annuler</button>
+    </div>
+
+    <div class="top-actions">
+      <span id="rustPerfBadge" class="perf-pill">-- ms</span>
+      <button id="btnQuickExport" class="btn-accent-sm">💾 Exporter PNG</button>
+    </div>
+  </header>
+
+  <!-- 3-Column planetgen Studio Workspace -->
+  <div class="studio-grid">
+    <!-- LEFT COLUMN: World Parameters & Manual Brushes -->
+    <aside class="panel-left">
+      <div class="panel-scroll">
+        <div class="panel-title-row">
+          <h2>Monde</h2>
+          <span id="archetypeTag" class="subtle-tag">Terrestre</span>
+        </div>
+
+        <!-- Physical Dimensions -->
+        <div class="pg-row">
+          <input type="range" id="p_radius_km" min="1500" max="22000" step="50" value="6371" />
+          <span class="pg-val" id="v_radius_km">6 371</span>
+          <label>Rayon (km)</label>
+        </div>
+        <div class="pg-row">
+          <input type="range" id="p_density" min="2.5" max="8.5" step="0.05" value="5.51" />
+          <span class="pg-val" id="v_density">5,51</span>
+          <label>Densité (g/cm³)</label>
+        </div>
+
+        <!-- World Code Row -->
+        <div class="code-block">
+          <label class="small-muted">Code / Graine (recrée exactement la carte) :</label>
+          <div class="code-input-row">
+            <input type="text" id="inputSeed" spellcheck="false" value="TER-004F9A2C" />
+            <button id="btnLoadSeed" class="pg-btn">Charger</button>
+            <button id="btnCopySeed" class="pg-btn">Copier</button>
+          </div>
+        </div>
+
+        <!-- Random & Catalogue Type Selector -->
+        <div class="btn-wrap-row">
+          <button id="btnRandomWorld" class="pg-btn primary-tint">🎲 Monde au hasard</button>
+          <button id="btnRegenSameType" class="pg-btn">🔄 Régénérer ce type</button>
+        </div>
+
+        <div class="catalogue-row">
+          <label class="small-muted">Créer une carte par type de monde :</label>
+          <select id="selectArchetype" class="pg-select">
+            <optgroup label="🌍 Mondes classiques">
+              <option value="terrestre" selected>Terrestre (Continents & Océans équilibrés)</option>
+              <option value="gaia">Gaïa (Climat doux, lagons & forêts luxuriantes)</option>
+              <option value="supercontinent">Supercontinent (Pangée, cœur rouge & grands rifts)</option>
+              <option value="archipel">Archipel volcanique & Atolls coralliens</option>
+            </optgroup>
+            <optgroup label="🌿 Humides, Côtiers & Forestiers">
+              <option value="forestiere">Forestière (Sylve continentale dense)</option>
+              <option value="lacustre">Lacustre (Milliers de lacs glaciaires & taïga)</option>
+              <option value="cascadienne">Cascadienne (Fjords escarpés & montagnes pluviales)</option>
+              <option value="provencale">Provençale (Calanques de calcaire blanc & maquis)</option>
+              <option value="tepuys">Tepuys & Jungle (Plateaux de grès & grands fleuves)</option>
+              <option value="bioluminescente">Bioluminescente (Flores sarcelle & plancton lumineux)</option>
+            </optgroup>
+            <optgroup label="🏜️ Secs, Arides & Savanes">
+              <option value="dunes">Dunes & Oasis (Mers de sable & bassins fossiles)</option>
+              <option value="mesa">Mésa & Badlands (Canyons rouges en gradins)</option>
+              <option value="outback">Outback (Terres ocres, lacs salés & brousse)</option>
+              <option value="steppe">Steppe & Prairies (Grandes plaines & massifs anciens)</option>
+            </optgroup>
+            <optgroup label="❄️ Froids & Polaires">
+              <option value="glaciaire">Glaciaire (Inlandsis, banquise fracturée & fjords)</option>
+            </optgroup>
+            <optgroup label="🌋 Extrêmes, Urbains & Vierge">
+              <option value="volcanique">Fournaise & Lave (Océans de magma & basalte noir)</option>
+              <option value="amethyste">Améthyste (Sables lilas, failles cristallines & quartz)</option>
+              <option value="ecumenopolis">Écuménopolis continentale (Mégapoles côtières)</option>
+              <option value="vierge">🖌️ Océan Vierge (Dessiner 100% manuellement)</option>
+            </optgroup>
+          </select>
+        </div>
+
+        <div class="btn-wrap-row" style="margin-top:4px;">
+          <button id="btnRerollColors" class="pg-btn full-w">🎨 Relancer toutes les couleurs de la palette</button>
+        </div>
+
+        <div class="checks-block">
+          <label class="pg-check">
+            <input type="checkbox" id="p_simulated_hd" checked />
+            <span>⛰ Relief simulé (HD — Érosion fluviale FastScape)</span>
+          </label>
+          <label class="pg-check">
+            <input type="checkbox" id="p_carve_faults" checked />
+            <span>⛏ Failles, rifts et canyons creusés</span>
+          </label>
+        </div>
+
+        <!-- SECTION 1: GEOLOGICAL EVOLUTION & CONTINENTS -->
+        <details class="pg-section" open>
+          <summary>⏳ Âge géologique & Continents</summary>
+          <div class="sec-body">
+            <div class="pg-select-row">
+              <label>Nombre de continents</label>
+              <select id="p_continent_count" class="pg-select-sm">
+                <option value="99">Libre (Tectonique pure)</option>
+                <option value="1">1 (Pangée)</option>
+                <option value="2">2 Continents</option>
+                <option value="3" selected>3 Continents</option>
+                <option value="4">4 Continents</option>
+                <option value="5">5 Continents</option>
+                <option value="6">6 Continents</option>
+                <option value="7">7 Continents</option>
+                <option value="0">0 (Océan vierge manuel)</option>
+              </select>
+            </div>
+
+            <div class="age-bar">
+              <div class="age-top">
+                <span id="eraLabel" class="era-pill">Âge des Collisions</span>
+                <button id="btnPlayAges" class="pg-btn-xs">▶ Évoluer</button>
+              </div>
+              <div class="pg-row">
+                <input type="range" id="p_world_age" min="0" max="500" step="5" value="185" />
+                <span class="pg-val" id="v_world_age">185 Ma</span>
+                <label>Âge</label>
+              </div>
+            </div>
+
+            <div class="pg-row">
+              <input type="range" id="p_continents_share" min="0.12" max="0.78" step="0.01" value="0.42" />
+              <span class="pg-val" id="v_continents_share">0,42</span>
+              <label>Continents</label>
+            </div>
+          </div>
+        </details>
+
+        <!-- SECTION 2: RELIEF & TECTONICS -->
+        <details class="pg-section" id="sec-relief" open>
+          <summary>🏔️ Relief & Tectonique des plaques</summary>
+          <div class="sec-body">
+            <div class="pg-row">
+              <input type="range" id="p_frequency" min="0.5" max="4.5" step="0.05" value="1.85" />
+              <span class="pg-val" id="v_frequency">1,85</span>
+              <label>Fréquence</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_octaves" min="2" max="10" step="1" value="7" />
+              <span class="pg-val" id="v_octaves">7</span>
+              <label>Octaves</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_warp" min="0" max="1.5" step="0.02" value="0.62" />
+              <span class="pg-val" id="v_warp">0,62</span>
+              <label>Torsion</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_ridged" min="0" max="1" step="0.02" value="0.68" />
+              <span class="pg-val" id="v_ridged">0,68</span>
+              <label>Crêtes</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_mountain_height" min="0" max="1.4" step="0.02" value="0.76" />
+              <span class="pg-val" id="v_mountain_height">0,76</span>
+              <label>Montagnes</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_bump" min="0.2" max="2.5" step="0.05" value="1.15" />
+              <span class="pg-val" id="v_bump">1,15</span>
+              <label>Relief ombré</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_tectonics" min="0" max="1" step="0.02" value="0.82" />
+              <span class="pg-val" id="v_tectonics">0,82</span>
+              <label>Tectonique</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_plate_count" min="4" max="24" step="1" value="15" />
+              <span class="pg-val" id="v_plate_count">15</span>
+              <label>Plaques</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_sim_strength" min="0.05" max="1.5" step="0.05" value="0.85" />
+              <span class="pg-val" id="v_sim_strength">0,85</span>
+              <label>Érosion HD</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_calanques" min="0" max="1" step="0.02" value="0.45" />
+              <span class="pg-val" id="v_calanques">0,45</span>
+              <label>Fjords/Rias</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_canyons" min="0" max="1" step="0.02" value="0.30" />
+              <span class="pg-val" id="v_canyons">0,30</span>
+              <label>Canyons</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_volcanoes" min="0" max="1" step="0.02" value="0.35" />
+              <span class="pg-val" id="v_volcanoes">0,35</span>
+              <label>Volcans</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_craters" min="0" max="1" step="0.02" value="0.00" />
+              <span class="pg-val" id="v_craters">0,00</span>
+              <label>Cratères</label>
+            </div>
+          </div>
+        </details>
+
+        <!-- SECTION 3: OCEANS & HYDROLOGY -->
+        <details class="pg-section">
+          <summary>🌊 Océans, Mers & Hydrologie</summary>
+          <div class="sec-body">
+            <div class="pg-row">
+              <input type="range" id="p_sea_level" min="0.18" max="0.78" step="0.01" value="0.45" />
+              <span class="pg-val" id="v_sea_level">0,45</span>
+              <label>Niveau mer</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_river_density" min="0" max="1" step="0.02" value="0.66" />
+              <span class="pg-val" id="v_river_density">0,66</span>
+              <label>Fleuves</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_lake_abundance" min="0" max="1" step="0.02" value="0.52" />
+              <span class="pg-val" id="v_lake_abundance">0,52</span>
+              <label>Grands lacs</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_reefs" min="0" max="1" step="0.02" value="0.35" />
+              <span class="pg-val" id="v_reefs">0,35</span>
+              <label>Récifs/Lagons</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_depth_fade" min="0.03" max="0.35" step="0.01" value="0.14" />
+              <span class="pg-val" id="v_depth_fade">0,14</span>
+              <label>Dégradé mer</label>
+            </div>
+            <label class="pg-check">
+              <input type="checkbox" id="p_molten_seas" />
+              <span>🔥 Océans de lave en fusion</span>
+            </label>
+            <div class="color-grid">
+              <label><input type="color" id="c_shallow_sea" value="#307ca2" /> Hauts-fonds</label>
+              <label><input type="color" id="c_deep_sea" value="#0b224a" /> Abysses</label>
+            </div>
+          </div>
+        </details>
+
+        <!-- SECTION 4: CLIMATE, BIOMES & PALETTE -->
+        <details class="pg-section">
+          <summary>🌦️ Climat, Biomes & Palette</summary>
+          <div class="sec-body">
+            <div class="pg-row">
+              <input type="range" id="p_eq_temp" min="-20" max="65" step="1" value="29" />
+              <span class="pg-val" id="v_eq_temp">29 °C</span>
+              <label>Équateur</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_pole_temp" min="-70" max="30" step="1" value="-24" />
+              <span class="pg-val" id="v_pole_temp">-24 °C</span>
+              <label>Pôles</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_lapse_rate" min="0" max="12" step="0.5" value="6.5" />
+              <span class="pg-val" id="v_lapse_rate">6,5</span>
+              <label>Refroid. alt.</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_rain_shadow" min="0" max="1" step="0.02" value="0.82" />
+              <span class="pg-val" id="v_rain_shadow">0,82</span>
+              <label>Ombre pluie</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_moisture" min="0" max="1" step="0.02" value="0.54" />
+              <span class="pg-val" id="v_moisture">0,54</span>
+              <label>Humidité</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_seasonality" min="0" max="1" step="0.02" value="0.42" />
+              <span class="pg-val" id="v_seasonality">0,42</span>
+              <label>Saisons</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_regional" min="0" max="1" step="0.02" value="0.58" />
+              <span class="pg-val" id="v_regional">0,58</span>
+              <label>Variété sol</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_biolum" min="0" max="1" step="0.02" value="0.00" />
+              <span class="pg-val" id="v_biolum">0,00</span>
+              <label>Bioluminesc.</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="p_urban" min="0" max="1" step="0.02" value="0.00" />
+              <span class="pg-val" id="v_urban">0,00</span>
+              <label>Urbanisation</label>
+            </div>
+            <label class="pg-check">
+              <input type="checkbox" id="p_ice_caps" checked />
+              <span>❄️ Banquise fracturée & calottes polaires</span>
+            </label>
+
+            <div class="color-grid">
+              <label><input type="color" id="c_beach" value="#d8c89e" /> Littoral</label>
+              <label><input type="color" id="c_lowland_dry" value="#b0a472" /> Steppe sèche</label>
+              <label><input type="color" id="c_lowland_wet" value="#548646" /> Forêt temp.</label>
+              <label><input type="color" id="c_tropical" value="#24622e" /> Jungle</label>
+              <label><input type="color" id="c_desert" value="#d6b680" /> Désert chaud</label>
+              <label><input type="color" id="c_highland" value="#8e866c" /> Piémonts</label>
+              <label><input type="color" id="c_rock" value="#76706a" /> Roche / Falaise</label>
+              <label><input type="color" id="c_snow" value="#f4f7fc" /> Neige & Glace</label>
+            </div>
+          </div>
+        </details>
+
+        <!-- SECTION 5: MANUAL TOPOGRAPHY SCULPTING -->
+        <details class="pg-section" id="sec-manual">
+          <summary>🖌️ Sculpture Manuelle & Lieux</summary>
+          <div class="sec-body">
+            <p class="small-muted">Dessinez directement sur la carte : côtes fractales, rivières et pluies se recalculent autour de vos traits.</p>
+            <div class="tool-matrix">
+              <button class="t-btn" data-tool="sculpt_land">🏝 Émerger Terre</button>
+              <button class="t-btn" data-tool="sculpt_ocean">🌊 Creuser Mer</button>
+              <button class="t-btn" data-tool="sculpt_mountain">⛰ Cordillère</button>
+              <button class="t-btn" data-tool="sculpt_canyon">⛏ Rift / Canyon</button>
+              <button class="t-btn" data-tool="sculpt_flatten">〰 Aplanir Bassin</button>
+              <button class="t-btn" data-tool="sculpt_erase">🧽 Gommer Relief</button>
+            </div>
+
+            <div class="pg-row">
+              <input type="range" id="b_radius" min="0.015" max="0.22" step="0.005" value="0.065" />
+              <span class="pg-val" id="v_b_radius">6,5%</span>
+              <label>Rayon</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="b_strength" min="0.10" max="1.0" step="0.05" value="0.65" />
+              <span class="pg-val" id="v_b_strength">0,65</span>
+              <label>Intensité</label>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="b_hardness" min="0.0" max="1.0" step="0.05" value="0.50" />
+              <span class="pg-val" id="v_b_hardness">0,50</span>
+              <label>Dureté</label>
+            </div>
+
+            <button id="btnClearSculpt" class="pg-btn full-w">🗑 Effacer toutes les retouches de relief</button>
+
+            <hr class="pg-hr" />
+            <label class="small-muted">📍 Étiquettes & Toponymes (Cliquer sur la carte) :</label>
+            <div class="marker-form">
+              <input type="text" id="markerName" value="Empire de Valoria" placeholder="Nom du continent, mer, cité..." />
+              <select id="markerCat" class="pg-select-sm">
+                <option value="region">Continent / Royaume</option>
+                <option value="sea">Océan / Mer</option>
+                <option value="city">Capitale / Cité</option>
+                <option value="magic">Site Mythique</option>
+              </select>
+              <button class="pg-btn" data-tool="place_marker">Poser au clic</button>
+            </div>
+            <div id="markerList" class="mini-list"></div>
+          </div>
+        </details>
+
+        <!-- SECTION 6: FANTASY REGIONS & FLOATING ISLANDS -->
+        <details class="pg-section" id="sec-fantasy">
+          <summary>✨ Régions Fantasy & Îles Volantes</summary>
+          <div class="sec-body">
+            <label class="small-muted">Peindre un biome surnaturel sur une région existante :</label>
+            <div class="tool-matrix" id="fantasyRegionBtns">
+              <button class="f-btn active" data-region="2">🌸 Forêt Enchantée</button>
+              <button class="f-btn" data-region="1">💀 Terres Mortes</button>
+              <button class="f-btn" data-region="3">🔮 Désert Cristal</button>
+              <button class="f-btn" data-region="4">🕸 Marais Maudit</button>
+              <button class="f-btn" data-region="5">🌋 Cendres & Lave</button>
+              <button class="f-btn" data-region="6">❄️ Hiver Éternel</button>
+              <button class="f-btn" data-region="7">✨ Plaines Bénies</button>
+              <button class="f-btn" data-region="8">🏙 Cité-Continent</button>
+              <button class="f-btn" data-region="0">🧽 Gomme Magique</button>
+            </div>
+            <button id="btnClearRegions" class="pg-btn full-w">🗑 Effacer les régions Fantasy peintes</button>
+
+            <hr class="pg-hr" />
+            <label class="small-muted">Poser une Merveille ou un Cataclysme au clic :</label>
+            <div class="tool-matrix" id="wonderBtns">
+              <button class="w-btn active" data-wonder="sky_islands">☁ Îles Volantes</button>
+              <button class="w-btn" data-wonder="shattered">⚡ Terres Brisées</button>
+              <button class="w-btn" data-wonder="maelstrom">🌀 Maelström</button>
+              <button class="w-btn" data-wonder="spire">🏔 Pic Céleste</button>
+              <button class="w-btn" data-wonder="crater">☄ Cratère Géant</button>
+            </div>
+            <div class="pg-row">
+              <input type="range" id="w_radius" min="0.04" max="0.26" step="0.01" value="0.11" />
+              <span class="pg-val" id="v_w_radius">11%</span>
+              <label>Envergure</label>
+            </div>
+            <div id="wonderList" class="mini-list"></div>
+          </div>
+        </details>
+      </div>
+    </aside>
+
+    <!-- CENTER COLUMN: 2D World Map Planisphere Viewport -->
+    <main class="viewport-center" id="viewportCenter">
+      <div id="mapTransform" class="map-transform">
+        <img id="mapImage" alt="Carte du monde" draggable="false" />
+        <canvas id="overlayCanvas"></canvas>
+      </div>
+
+      <!-- Bottom-Left Scale Bar & Zoom Pill -->
+      <div class="map-hud-bottom-left">
+        <div class="scale-bar-box">
+          <div id="scaleBarLine" class="scale-line"></div>
+          <span id="scaleBarText">1 000 km</span>
+        </div>
+        <div class="zoom-controls">
+          <button id="btnZoomOut">−</button>
+          <span id="zoomPct">100%</span>
+          <button id="btnZoomIn">+</button>
+          <button id="btnZoomFit" title="Recadrer la carte">⟲</button>
+        </div>
+      </div>
+
+      <!-- Active Brush Banner -->
+      <div id="toolStatusPill" class="tool-status-pill hidden"></div>
+    </main>
+
+    <!-- RIGHT COLUMN: Fiche du Monde & Display Layer Controls (planetgen info.rs style) -->
+    <aside class="panel-right">
+      <div class="info-scroll">
+        <h2>Fiche du monde</h2>
+        <div class="sheet-title" id="sh_code">TER-004F9A2C</div>
+        <div class="small-muted" id="sh_subtitle">Carte planisphère 2D — Valeurs physiques & géologiques</div>
+
+        <div class="sheet-section">
+          <h3>Qu'est-ce que ce monde ?</h3>
+          <p id="sh_summary" class="prose-text">Chargement de la simulation géologique Rust…</p>
+          <p id="sh_habitability" class="verdict-text"></p>
+        </div>
+
+        <div class="sheet-section">
+          <h3>Surface & Tectonique</h3>
+          <table class="pg-table">
+            <tr><td>Océans et mers</td><td id="sh_ocean">-- %</td></tr>
+            <tr><td>Terres émergées</td><td id="sh_land">-- %</td></tr>
+            <tr><td>Glaces et banquise</td><td id="sh_ice">-- %</td></tr>
+            <tr><td>Grands lacs</td><td id="sh_lakes">-- %</td></tr>
+            <tr><td>Continents majeurs</td><td id="sh_continents">--</td></tr>
+            <tr><td>Plaques tectoniques</td><td id="sh_plates">--</td></tr>
+            <tr><td>Point culminant</td><td id="sh_peak">-- m</td></tr>
+            <tr><td>Fosse maximale</td><td id="sh_trench">-- m</td></tr>
+          </table>
+        </div>
+
+        <div class="sheet-section">
+          <h3>Dimensions & Échelle</h3>
+          <table class="pg-table">
+            <tr><td>Rayon équatorial</td><td id="sh_radius">-- km</td></tr>
+            <tr><td>Circonférence</td><td id="sh_circ">-- km</td></tr>
+            <tr><td>Superficie totale</td><td id="sh_area">-- M km²</td></tr>
+            <tr><td>Gravité de surface</td><td id="sh_grav">-- g</td></tr>
+            <tr><td>Résolution carte</td><td id="sh_scale">-- km/px</td></tr>
+          </table>
+        </div>
+
+        <div class="sheet-section">
+          <h3>Températures</h3>
+          <table class="pg-table">
+            <tr><td>Équateur</td><td id="sh_teq">-- °C</td></tr>
+            <tr><td>Pôles</td><td id="sh_tpole">-- °C</td></tr>
+            <tr><td>Moyenne globale</td><td id="sh_tmean">-- °C</td></tr>
+          </table>
+        </div>
+
+        <div class="sheet-section probe-box">
+          <h3>Inspection sous le curseur</h3>
+          <table class="pg-table">
+            <tr><td>Coordonnées</td><td id="pr_coords">--</td></tr>
+            <tr><td>Milieu / Biome</td><td id="pr_biome">Survolez la carte</td></tr>
+            <tr><td>Altitude / Fond</td><td id="pr_alt">-- m</td></tr>
+            <tr><td>Pente locale</td><td id="pr_slope">-- °</td></tr>
+            <tr><td>Température</td><td id="pr_temp">-- °C</td></tr>
+            <tr><td>Précipitations</td><td id="pr_rain">-- mm/an</td></tr>
+            <tr><td>Plaque lithosph.</td><td id="pr_plate">--</td></tr>
+          </table>
+        </div>
+      </div>
+
+      <!-- Docked Bottom View & Export Box (matches planetgen bottom-right "Vue" panel) -->
+      <div class="view-dock">
+        <h3>Vue & Calques</h3>
+        <div class="view-row">
+          <select id="selLayer" class="pg-select">
+            <option value="satellite" selected>Satellite (Couleurs naturelles)</option>
+            <option value="relief">Relief Hypsométrique</option>
+            <option value="plates">Plaques & Frontières tectoniques</option>
+            <option value="temp">Températures au sol (°C)</option>
+            <option value="rain">Précipitations & Vents</option>
+            <option value="biomes">Biomes & Régions Fantasy</option>
+            <option value="erosion">Érosion, Pentes & Sédiments</option>
+            <option value="parchment">Parchemin Cartographique</option>
+            <option value="heightmap">Heightmap N&B (Export 3D)</option>
+          </select>
+          <input type="range" id="optLayerOpacity" min="0.2" max="1.0" step="0.05" value="1.0" title="Opacité du calque" />
+        </div>
+
+        <div id="layerLegend" class="legend-bar hidden"></div>
+
+        <div class="view-row">
+          <label class="small-muted">Projection :</label>
+          <select id="selProjection" class="pg-select-sm">
+            <option value="equirect" selected>Équirectangulaire (2:1)</option>
+            <option value="mercator">Mercator (81°)</option>
+          </select>
+        </div>
+
+        <div class="view-checks">
+          <label class="pg-check"><input type="checkbox" id="optHillshade" checked /> <span>Relief ombré 3D</span></label>
+          <label class="pg-check"><input type="checkbox" id="optGraticule" /> <span>Grille 15°</span></label>
+          <label class="pg-check"><input type="checkbox" id="optPlatesOverlay" /> <span>Failles & Vecteurs</span></label>
+          <label class="pg-check"><input type="checkbox" id="optWindArrows" /> <span>Courants des vents</span></label>
+          <label class="pg-check"><input type="checkbox" id="optContours" /> <span>Courbes de niveau</span></label>
+          <label class="pg-check"><input type="checkbox" id="optShowLabels" checked /> <span>Repères et noms</span></label>
+        </div>
+
+        <div class="export-row">
+          <select id="selExportWidth" class="pg-select-sm">
+            <option value="1080">1080 px</option>
+            <option value="2048" selected>2048 px (2K)</option>
+            <option value="3200">3200 px (UHD)</option>
+          </select>
+          <button id="btnExportPNG" class="pg-btn primary-tint">📸 Exporter PNG</button>
+          <button id="btnSaveJSON" class="pg-btn" title="Sauvegarder le projet JSON">💾</button>
+          <button id="btnLoadJSON" class="pg-btn" title="Charger un projet JSON">📂</button>
+          <input type="file" id="fileLoadJSON" accept=".json" class="hidden" />
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+# AVX2 (any x86-64 CPU since ~2013-2015): the noise of LoD tiles is evaluated 8 samples at a time.
+# Without it everything still works, with the scalar code of `noise.rs`.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

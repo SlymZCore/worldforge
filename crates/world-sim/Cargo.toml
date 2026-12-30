@@ -1,0 +1,11 @@
+[package]
+name = "world-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rayon.workspace = true
+world-core = { path = "../world-core" }
+
+[features]
+kernel = ["world-core/kernel"]

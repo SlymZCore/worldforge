@@ -1,0 +1,1030 @@
+// No console in window mode. As a server, the program writes to that of its parent, see `window.rs`.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod assets;
+mod reload;
+mod window;
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use world_core::math::Vec3;
+use world_core::{Permafrost, Rock, WorldParams, WorldSeed};
+use world_render::lod::gpu::{self, Card, CardWorld};
+use world_render::section::{self, Under};
+use world_render::{
+    compute_vertex_colors, compute_vertex_heights, inspect, render_flat_map_png, render_lod_tile_binary,
+    Projection, RenderLayer, Terrain,
+};
+use world_sim::ocean::{sea_ice_cover, sea_surface_c};
+use world_sim::{WorldPipeline, WorldSnapshot};
+
+/// Lays out what is sent to the graphics card.
+#[global_allocator]
+static MEMORY: gpu::Arena = gpu::Arena;
+/// Code of the graphics card, see `build.rs`.
+const CARD_CODE: &str = include_str!(concat!(env!("OUT_DIR"), "/kernel.ptx"));
+
+/// The port listened to, which "Recharger" hands to the next program.
+static PORT: AtomicU16 = AtomicU16::new(0);
+static RELOADING: AtomicBool = AtomicBool::new(false);
+
+/// Everything the request handlers share.
+struct App {
+    /// Held during a whole generation. Always locked before `state`.
+    pipeline: Mutex<WorldPipeline>,
+    /// The current world, only locked for an instant: tiles keep streaming during a generation.
+    state: Mutex<AppState>,
+    tile_cache: Mutex<TileCache>,
+    /// Threads that draw the tiles on screen, as important as any other program.
+    tile_pool: rayon::ThreadPool,
+    /// One is held while drawing with all threads: more tiles at once would delay each other.
+    tile_turns: [Mutex<()>; 2],
+    next_turn: AtomicUsize,
+    /// Held while drawing the first of several tiles that inherit the same relief, which would otherwise be
+    /// eroded once for each.
+    families: [Mutex<()>; 64],
+    /// The single one, of low priority, used instead during a generation, which would otherwise take 30% longer.
+    quiet_tile_pool: rayon::ThreadPool,
+    /// The graphics card, once ready to draw tiles
+    card: OnceLock<Arc<Card>>,
+    /// Generations running or waiting.
+    generating: AtomicUsize,
+}
+
+struct AppState {
+    snapshot: Arc<WorldSnapshot>,
+    /// Eroded relief of that world, computed as tiles need it.
+    terrain: Arc<Terrain>,
+    /// That world on the graphics card, which then draws the tiles
+    on_card: Option<Arc<CardWorld>>,
+    version: u64,
+}
+
+impl App {
+    /// Copies a world to the graphics card, if there is one that can draw.
+    fn send(&self, snapshot: &WorldSnapshot, terrain: &Terrain) -> Option<Arc<CardWorld>> {
+        let card = self.card.get()?;
+        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(CardWorld::new(card, snapshot, terrain)))).ok()?;
+        gpu::lend(terrain, &sent);
+        Some(sent)
+    }
+
+    /// Gets the card ready, which takes a while the first time: the driver compiles its code.
+    fn open_card(&self) {
+        if CARD_CODE.is_empty() || std::env::var_os("WORLDFORGE_NO_CARD").is_some() {
+            return;
+        }
+        match Card::open(CARD_CODE) {
+            Ok(card) => {
+                let _ = self.card.set(Arc::new(card));
+                // No generation may slip in between.
+                let _pipeline = self.pipeline.lock().unwrap();
+                let (snapshot, terrain) = {
+                    let s = self.state.lock().unwrap();
+                    (Arc::clone(&s.snapshot), Arc::clone(&s.terrain))
+                };
+                let on_card = self.send(&snapshot, &terrain);
+                self.state.lock().unwrap().on_card = on_card;
+                println!("Tiles are drawn by the graphics card");
+            }
+            Err(why) => println!("Tiles are drawn by the processor ({why})"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TileCacheKey {
+    version: u64,
+    layer: u8,
+    face: u8,
+    level: u8,
+    x: u32,
+    y: u32,
+}
+
+struct TileCache {
+    version: u64,
+    tick: u64,
+    entries: HashMap<TileCacheKey, (u64, Arc<Vec<u8>>)>,
+}
+
+const MAX_SERVER_TILE_CACHE: usize = 512;
+
+impl TileCache {
+    fn new(version: u64) -> Self {
+        Self {
+            version,
+            tick: 0,
+            entries: HashMap::with_capacity(MAX_SERVER_TILE_CACHE),
+        }
+    }
+
+    fn get(&mut self, key: TileCacheKey) -> Option<Arc<Vec<u8>>> {
+        if self.version != key.version {
+            self.entries.clear();
+            self.version = key.version;
+            return None;
+        }
+        self.tick += 1;
+        let t = self.tick;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = t;
+            return Some(Arc::clone(&entry.1));
+        }
+        None
+    }
+
+    fn insert(&mut self, key: TileCacheKey, data: Arc<Vec<u8>>) {
+        if self.version != key.version {
+            self.entries.clear();
+            self.version = key.version;
+        }
+        self.tick += 1;
+        if self.entries.len() >= MAX_SERVER_TILE_CACHE && !self.entries.contains_key(&key) {
+            // Evict the oldest 64 entries in one batch
+            let mut ages: Vec<(u64, TileCacheKey)> = self
+                .entries
+                .iter()
+                .map(|(&k, &(ts, _))| (ts, k))
+                .collect();
+            ages.sort_unstable_by_key(|&(ts, _)| ts);
+            for &(_, k) in ages.iter().take(64) {
+                self.entries.remove(&k);
+            }
+        }
+        self.entries.insert(key, (self.tick, data));
+    }
+}
+
+fn layer_to_u8(layer: RenderLayer) -> u8 {
+    match layer {
+        RenderLayer::Physical => 0,
+        RenderLayer::Elevation => 1,
+        RenderLayer::Plates => 2,
+        RenderLayer::Winds => 3,
+        RenderLayer::Pressure => 4,
+        RenderLayer::Temperature => 5,
+        RenderLayer::Moisture => 6,
+        RenderLayer::Biomes => 7,
+        RenderLayer::Currents => 8,
+        RenderLayer::SeaSurface => 9,
+        RenderLayer::Precipitation => 10,
+        RenderLayer::ThermalRange => 11,
+        RenderLayer::Hydrology => 12,
+        RenderLayer::Erosion => 13,
+        RenderLayer::Koppen => 14,
+        RenderLayer::Soils => 15,
+        RenderLayer::Vegetation => 16,
+        RenderLayer::Cryosphere => 17,
+        RenderLayer::Reefs => 18,
+        RenderLayer::Geology => 19,
+    }
+}
+
+#[derive(Serialize)]
+struct StateResponse<'a> {
+    version: u64,
+    params: &'a WorldParams,
+    stats: &'a world_core::WorldStats,
+}
+
+/// What covers a point of land.
+#[derive(Serialize)]
+struct GroundResponse {
+    koppen: String,
+    koppen_label: &'static str,
+    soil: &'static str,
+    trees: f32,
+    grass: f32,
+    productivity_g_m2: f32,
+    humidity: f32,
+    snowline_m: f32,
+    permanent_snow: bool,
+    /// Absent where the ground never freezes for good.
+    permafrost: Option<&'static str>,
+    active_layer_m: f32,
+}
+
+/// Beds under a point, down to the center of the planet.
+#[derive(Serialize)]
+struct RockResponse {
+    label: &'static str,
+    family: &'static str,
+    looks: &'static str,
+    landforms: &'static str,
+    province: &'static str,
+    /// 1 for an ordinary sandstone; more wears faster.
+    erodibility: f32,
+    solubility: f32,
+    /// Rock under loose deposits, if any.
+    under: Option<&'static str>,
+    crust_km: f32,
+    layers: Vec<LayerResponse>,
+}
+
+#[derive(Serialize)]
+struct LayerResponse {
+    label: &'static str,
+    family: &'static str,
+    color: [u8; 3],
+    top_m: f32,
+    bottom_m: f32,
+}
+
+fn rock_response(u: &Under, radius_km: f32) -> RockResponse {
+    let rock = u.at(0.0, radius_km);
+    let info = rock.info();
+    let layers = u.layers(radius_km * 1000.0, radius_km);
+    RockResponse {
+        label: info.label,
+        family: info.family.label_fr(),
+        looks: info.looks,
+        landforms: info.landforms,
+        province: u.rock.suite.label_fr(),
+        erodibility: info.erodibility,
+        solubility: info.solubility,
+        under: u.rock.cover.map(|_| u.rock.bedrock().info().label),
+        crust_km: u.crust_km,
+        layers: layers
+            .into_iter()
+            .map(|(r, top_m, bottom_m)| LayerResponse { label: r.info().label, family: r.info().family.label_fr(), color: r.info().color, top_m, bottom_m })
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+struct SliceResponse {
+    width: usize,
+    rows: usize,
+    top_m: f32,
+    bottom_m: f32,
+    length_km: f64,
+    /// Label, family & color of each rock number.
+    rocks: Vec<(&'static str, &'static str, [u8; 3])>,
+    provinces: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct CoralResponse {
+    reef: f32,
+    suitable: f32,
+    sediment_mg_l: f32,
+}
+
+#[derive(Serialize)]
+struct LegendResponse {
+    layer: &'static str,
+    title: &'static str,
+    columns: u8,
+    items: Vec<([u8; 3], String)>,
+}
+
+#[derive(Serialize)]
+struct ProbeResponse {
+    cell_id: usize,
+    lat_deg: f64,
+    lon_deg: f64,
+    /// Exactly as drawn at the point.
+    elevation_m: f32,
+    slope_deg: f32,
+    /// Height change caused by erosion (negative = carved, positive = sediment).
+    erosion_m: f32,
+    plate_id: u16,
+    is_continental: bool,
+    boundary_type: &'static str,
+    boundary_stress: f32,
+    crust_thickness_km: f32,
+    crust_age_myr: f32,
+    hotspot_lift_m: f32,
+    trench_depth_m: f32,
+    pressure_hpa: f32,
+    wind_speed_ms: f32,
+    wind_dir_label: &'static str,
+    wind_zone: &'static str,
+    orographic_precip: f32,
+    temperature_c: f32,
+    moisture: f32,
+    biome: &'static str,
+    ground: Option<GroundResponse>,
+    corals: Option<CoralResponse>,
+    /// Yearly means & seasonal contrast.
+    precipitation_mm: f32,
+    annual_temperature_c: f32,
+    thermal_range_c: f32,
+    discharge_m3s: f32,
+    strahler: u8,
+    landform: Option<&'static str>,
+    rock: RockResponse,
+    /// Kind of lake covering part of the cell, if any.
+    lake: Option<&'static str>,
+    lake_level_m: f32,
+    /// Heat brought by the sea, on the water or carried inland by the wind.
+    sea_heat_c: f32,
+    fog: f32,
+    // Meaningful at sea only.
+    sst_c: f32,
+    current_ms: f32,
+    current_dir_label: &'static str,
+    upwelling: f32,
+    sea_ice: f32,
+}
+
+fn wind_compass_label(u_east: f32, v_north: f32) -> &'static str {
+    if u_east * u_east + v_north * v_north < 0.25 {
+        return "Calme";
+    }
+    // Direction the wind blows TOWARD (angle from North clockwise)
+    let angle = u_east.atan2(v_north).to_degrees().rem_euclid(360.0);
+    match ((angle + 22.5) / 45.0) as u32 % 8 {
+        0 => "→ Nord",
+        1 => "→ Nord-Est",
+        2 => "→ Est",
+        3 => "→ Sud-Est",
+        4 => "→ Sud",
+        5 => "→ Sud-Ouest",
+        6 => "→ Ouest",
+        _ => "→ Nord-Ouest",
+    }
+}
+
+fn parse_query(url: &str) -> (&str, HashMap<String, String>) {
+    let mut map = HashMap::new();
+    let Some((path, q)) = url.split_once('?') else {
+        return (url, map);
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    (path, map)
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+}
+
+fn send_json<T: Serialize>(req: Request, value: &T) {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let resp = Response::from_data(body)
+        .with_header(header("Content-Type", "application/json; charset=utf-8"))
+        .with_header(header("Cache-Control", "no-store"));
+    let _ = req.respond(resp);
+}
+
+fn send_bytes(req: Request, body: Vec<u8>) {
+    let resp = Response::from_data(body)
+        .with_header(header("Content-Type", "application/octet-stream"))
+        .with_header(header("Cache-Control", "no-store"));
+    let _ = req.respond(resp);
+}
+
+fn send_error(req: Request, status: u16, msg: &str) {
+    let body = serde_json::json!({ "error": msg }).to_string();
+    let resp = Response::from_string(body)
+        .with_status_code(StatusCode(status))
+        .with_header(header("Content-Type", "application/json; charset=utf-8"));
+    let _ = req.respond(resp);
+}
+
+fn static_dir() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let direct = cwd.join("static");
+    if direct.exists() {
+        return direct;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let candidate = root.join("static");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    direct
+}
+
+fn serve_static(req: Request, rel_path: &str, mime: &str) {
+    match assets::read(&static_dir(), rel_path) {
+        Some(bytes) => {
+            let resp = Response::from_data(bytes)
+                .with_header(header("Content-Type", mime))
+                .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
+        None => send_error(req, 404, &format!("Asset not found: {rel_path}")),
+    }
+}
+
+/// Makes the current thread yield to those of normal priority.
+fn lower_thread_priority() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        // SAFETY: plain Win32 calls on the pseudo-handle of the current thread. On failure the
+        // thread keeps its normal priority.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
+
+fn handle_request(mut req: Request, app: &App) {
+    let App { pipeline, state, tile_cache, .. } = app;
+    let method = req.method().clone();
+    let url = req.url().to_string();
+    let (path, query) = parse_query(&url);
+
+    match (method, path) {
+        (Method::Get, "/") | (Method::Get, "/index.html") => {
+            serve_static(req, "index.html", "text/html; charset=utf-8");
+        }
+        (Method::Get, "/style.css") => {
+            serve_static(req, "style.css", "text/css; charset=utf-8");
+        }
+        (Method::Get, path) if path.ends_with(".js") && assets::has(&path[1..]) => {
+            serve_static(req, &path[1..], "application/javascript; charset=utf-8");
+        }
+        (Method::Get, "/favicon.ico") => {
+            serve_static(req, "favicon.ico", "image/x-icon");
+        }
+        (Method::Get, "/api/presets") => {
+            send_json(req, &WorldParams::presets());
+        }
+        (Method::Get, "/api/strata") => {
+            // Beds of each rock, as laid down in this world: number of columns & of cells (u32), height of
+            // a cell (f32), rock of each column (u32), then the cells, 4 bytes each, from the top down.
+            use world_core::stratigraphy::{columns, CELLS, CELL_M};
+            let seed = WorldSeed::from_str(&state.lock().unwrap().snapshot.params.seed);
+            let all = columns(seed);
+            let mut buf = Vec::with_capacity(12 + all.len() * (4 + CELLS * 4));
+            buf.extend_from_slice(&(all.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(CELLS as u32).to_le_bytes());
+            buf.extend_from_slice(&CELL_M.to_le_bytes());
+            for (rock, _) in &all {
+                buf.extend_from_slice(&(*rock as u32).to_le_bytes());
+            }
+            for (_, cells) in &all {
+                buf.extend_from_slice(cells);
+            }
+            send_bytes(req, buf);
+        }
+        (Method::Get, "/api/legends") => {
+            let legends: Vec<LegendResponse> = world_render::palette::legends()
+                .into_iter()
+                .map(|l| LegendResponse { layer: l.layer, title: l.title, columns: l.columns, items: l.items })
+                .collect();
+            send_json(req, &legends);
+        }
+        (Method::Get, "/api/instance") => send_json(req, &std::process::id()),
+        (Method::Post, "/api/reload") => {
+            // A page of another site cannot send this header.
+            if !req.headers().iter().any(|h| h.field.equiv("X-WorldForge")) {
+                send_error(req, 403, "Forbidden");
+            } else if RELOADING.swap(true, Ordering::SeqCst) {
+                send_error(req, 409, "Rechargement déjà en cours");
+            } else {
+                match reload::restart_if_changed(PORT.load(Ordering::Relaxed)) {
+                    Ok(restart) => {
+                        send_json(req, &restart);
+                        if restart {
+                            // Time for the answer to leave.
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            std::process::exit(0);
+                        }
+                    }
+                    Err(e) => send_error(req, 500, &e),
+                }
+                RELOADING.store(false, Ordering::SeqCst);
+            }
+        }
+        (Method::Get, "/api/state") => {
+            let guard = state.lock().unwrap();
+            let payload = StateResponse {
+                version: guard.version,
+                params: &guard.snapshot.params,
+                stats: &guard.snapshot.stats,
+            };
+            send_json(req, &payload);
+        }
+        (Method::Get, "/api/sketch") => {
+            // The current world as a sketch, to draw from.
+            let snap = Arc::clone(&state.lock().unwrap().snapshot);
+            send_json(req, &world_sim::drawing::trace(&snap, 1024, 512));
+        }
+        (Method::Post, "/api/generate") => {
+            let mut body = String::new();
+            if req.as_reader().read_to_string(&mut body).is_err() {
+                send_error(req, 400, "Invalid request body");
+                return;
+            }
+            let params: WorldParams = match serde_json::from_str(&body) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(req, 400, &format!("Invalid JSON params: {e}"));
+                    return;
+                }
+            };
+            app.generating.fetch_add(1, Ordering::Relaxed);
+            let mut pipeline = pipeline.lock().unwrap();
+            let snap = Arc::new(pipeline.generate(params));
+            app.generating.fetch_sub(1, Ordering::Relaxed);
+            let terrain = Arc::new(Terrain::new(&snap));
+            let on_card = app.send(&snap, &terrain);
+            let mut guard = state.lock().unwrap();
+            guard.terrain = terrain;
+            let old = std::mem::replace(&mut guard.on_card, on_card);
+            guard.snapshot = snap;
+            guard.version += 1;
+            let payload = StateResponse {
+                version: guard.version,
+                params: &guard.snapshot.params,
+                stats: &guard.snapshot.stats,
+            };
+            send_json(req, &payload);
+            drop(guard);
+            drop(old);
+        }
+        (Method::Get, "/api/tile") => {
+            let face: u8 = query.get("face").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let level: u8 = query.get("level").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let x: u32 = query.get("x").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let y: u32 = query.get("y").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let layer = RenderLayer::from_str(
+                query.get("layer").map(String::as_str).unwrap_or("physical"),
+            );
+            let wanted_ver: Option<u64> = query.get("ver").and_then(|s| s.parse().ok());
+
+            // Release AppState lock immediately while checking cache or rendering tile!
+            let (snap, terrain, on_card, ver) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), Arc::clone(&guard.terrain), guard.on_card.clone(), guard.version)
+            };
+            if wanted_ver.is_some_and(|v| v != ver) {
+                send_error(req, 409, "Another world has been generated");
+                return;
+            }
+            let cache_key = TileCacheKey {
+                version: ver,
+                layer: layer_to_u8(layer),
+                face: face.min(5),
+                level: level.min(17),
+                x,
+                y,
+            };
+            let cached = { tile_cache.lock().unwrap().get(cache_key) };
+            let buf: Vec<u8> = if let Some(cached) = cached {
+                (*cached).clone()
+            } else {
+                let quiet = app.generating.load(Ordering::Relaxed) > 0;
+                let draw = || render_lod_tile_binary(&snap, &terrain, face, level, x, y, layer);
+                let by_card = on_card.and_then(|w| {
+                    let tile = || w.tile(&snap, &terrain, face, level, x, y, layer);
+                    let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(tile));
+                    if drawn.is_err() {
+                        // A card that failed once is left alone.
+                        state.lock().unwrap().on_card = None;
+                    }
+                    drawn.ok().flatten()
+                });
+                let rendered = if let Some(tile) = by_card {
+                    tile
+                } else if quiet {
+                    app.quiet_tile_pool.install(draw)
+                } else {
+                    // Siblings wait here for the first one, without taking the turn of another tile.
+                    let family = (x >> 2).wrapping_mul(31).wrapping_add(y >> 2).wrapping_mul(7).wrapping_add(face.into());
+                    let orphan = || !terrain.has_parent(cache_key.level, cache_key.face, x, y);
+                    let first = orphan().then(|| app.families[family as usize % app.families.len()].lock().unwrap_or_else(|e| e.into_inner()));
+                    // Once the first is done, the others go on together.
+                    let _family = first.filter(|_| orphan());
+                    let turn = app.next_turn.fetch_add(1, Ordering::Relaxed) % app.tile_turns.len();
+                    let _turn = app.tile_turns[turn].lock().unwrap();
+                    app.tile_pool.install(draw)
+                };
+                let arc = Arc::new(rendered);
+                let copy = (*arc).clone();
+                tile_cache.lock().unwrap().insert(cache_key, arc);
+                copy
+            };
+            let resp = Response::from_data(buf)
+                .with_header(header("Content-Type", "application/octet-stream"))
+                // Versions restart at 1 with the server: a browser cache would mix worlds up.
+                .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
+        (Method::Get, "/api/mesh/geometry") => {
+            let mesh = {
+                let guard = state.lock().unwrap();
+                Arc::clone(&guard.snapshot.mesh)
+            };
+            let v_count = mesh.positions.len() as u32;
+            let i_count = (mesh.triangles.len() * 3) as u32;
+            let mut buf = Vec::with_capacity(8 + (v_count as usize) * 12 + (i_count as usize) * 4);
+            buf.extend_from_slice(&v_count.to_le_bytes());
+            buf.extend_from_slice(&i_count.to_le_bytes());
+            for p in &mesh.positions {
+                buf.extend_from_slice(&p.x.to_le_bytes());
+                buf.extend_from_slice(&p.y.to_le_bytes());
+                buf.extend_from_slice(&p.z.to_le_bytes());
+            }
+            for tri in &mesh.triangles {
+                buf.extend_from_slice(&tri[0].to_le_bytes());
+                buf.extend_from_slice(&tri[1].to_le_bytes());
+                buf.extend_from_slice(&tri[2].to_le_bytes());
+            }
+            let resp = Response::from_data(buf)
+                .with_header(header("Content-Type", "application/octet-stream"))
+                .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
+        (Method::Get, "/api/mesh/surface") => {
+            let layer = RenderLayer::from_str(
+                query.get("layer").map(String::as_str).unwrap_or("physical"),
+            );
+            let snap = {
+                let guard = state.lock().unwrap();
+                Arc::clone(&guard.snapshot)
+            };
+            let heights = compute_vertex_heights(&snap);
+            let colors = compute_vertex_colors(&snap, layer);
+            let mut buf = Vec::with_capacity(heights.len() * 4 + colors.len());
+            for h in &heights {
+                buf.extend_from_slice(&h.to_le_bytes());
+            }
+            buf.extend_from_slice(&colors);
+            let resp = Response::from_data(buf)
+                .with_header(header("Content-Type", "application/octet-stream"))
+                .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
+        (Method::Get, "/api/probe") => {
+            let angle = |name: &str, max: f64| {
+                let v = query.get(name).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                v.clamp(-max, max)
+            };
+            let (lat_deg, lon_deg) = (angle("lat", 90.0), angle("lon", 180.0));
+            let ((slat, clat), (slon, clon)) = (lat_deg.to_radians().sin_cos(), lon_deg.to_radians().sin_cos());
+            let (snap, terrain) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), Arc::clone(&guard.terrain))
+            };
+            let here = inspect(&snap, &terrain, [clat * clon, slat, clat * slon]);
+            // Fields that vary slowly are read between the cells of the simulation.
+            let mix = |f: &dyn Fn(usize) -> f32| here.weights.iter().map(|&(i, w)| f(i) * w).sum::<f32>();
+            let mix_vec = |v: &[Vec3]| here.weights.iter().fold(Vec3::ZERO, |sum, &(i, w)| sum + v[i] * w);
+            let i = here.nearest_cell;
+            let plate = here.plate_cell;
+            let dir = Vec3::from_lat_lon(lat_deg.to_radians() as f32, lon_deg.to_radians() as f32);
+            let (east, north) = dir.tangent_basis();
+            let wind = mix_vec(&snap.atmo_ocean.wind_vec);
+            let current = mix_vec(&snap.ocean.current);
+            let (tec, air) = (&snap.tectonics, &snap.atmo_ocean);
+            let resp = ProbeResponse {
+                cell_id: i,
+                lat_deg,
+                lon_deg,
+                elevation_m: here.elevation_m,
+                slope_deg: here.slope_deg,
+                erosion_m: mix(&|i| snap.elevation.elevation_m[i] - snap.raw_elevation.elevation_m[i]),
+                plate_id: tec.plate_id[plate],
+                is_continental: tec.is_continental[plate],
+                boundary_type: tec.boundary_type[plate].label_fr(),
+                boundary_stress: mix(&|i| tec.boundary_stress[i]),
+                crust_thickness_km: mix(&|i| tec.crust_thickness_km[i]),
+                crust_age_myr: mix(&|i| tec.crust_age_myr[i]),
+                hotspot_lift_m: mix(&|i| tec.hotspot_lift_m[i]),
+                trench_depth_m: mix(&|i| tec.trench_depth_m[i]),
+                pressure_hpa: mix(&|i| air.pressure_hpa[i]),
+                wind_speed_ms: wind.length(),
+                wind_dir_label: wind_compass_label(wind.dot(east), wind.dot(north)),
+                wind_zone: air.wind_zone[i].label_fr(),
+                orographic_precip: mix(&|i| air.orographic_precip[i]),
+                temperature_c: here.season_temperature_c,
+                moisture: here.season_moisture,
+                biome: here.biome.label_fr(),
+                ground: here.surface.map(|(s, snowline_m)| GroundResponse {
+                    koppen: format!("{:?}", s.koppen),
+                    koppen_label: s.koppen.label_fr(),
+                    soil: s.soil.label_fr(),
+                    trees: s.trees,
+                    grass: s.grass,
+                    productivity_g_m2: s.productivity,
+                    humidity: s.humidity,
+                    snowline_m,
+                    permanent_snow: s.permanent_snow,
+                    permafrost: (s.permafrost != Permafrost::None).then(|| s.permafrost.label_fr()),
+                    active_layer_m: s.active_layer_m,
+                }),
+                corals: here.sea.map(|(reef, suitable, sediment_mg_l)| CoralResponse { reef, suitable, sediment_mg_l }),
+                precipitation_mm: world_core::state::precipitation_mm(here.annual_moisture),
+                annual_temperature_c: here.annual_temperature_c,
+                thermal_range_c: mix(&|i| snap.annual_climate.thermal_range_c[i]),
+                discharge_m3s: here.river_m3s,
+                strahler: here.river_order,
+                landform: here.landform,
+                rock: rock_response(
+                    &section::under(&snap, &terrain, [clat * clon, slat, clat * slon]),
+                    snap.params.planet.radius_km,
+                ),
+                lake: here.lake.map(|(_, salty)| if salty { "Salé (fermé)" } else { "Eau douce" }),
+                lake_level_m: here.lake.map_or(0.0, |(level, _)| level),
+                sea_heat_c: mix(&|i| air.ocean_temp_anomaly_c[i]),
+                fog: mix(&|i| air.coastal_fog[i]),
+                sst_c: sea_surface_c(here.season_temperature_c),
+                current_ms: current.length(),
+                // The label function calls anything under 0.5 calm: compare in cm/s.
+                current_dir_label: wind_compass_label(current.dot(east) * 100.0, current.dot(north) * 100.0),
+                upwelling: mix(&|i| snap.ocean.upwelling[i]),
+                sea_ice: sea_ice_cover(here.season_temperature_c),
+            };
+            send_json(req, &resp);
+        }
+        (Method::Get, "/api/section") => {
+            // JSON header, padded to 4 bytes & preceded by its length; then altitudes (f32) and rocks (u8).
+            let number = |name: &str, default: f64| query.get(name).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(default);
+            let (lat, lon, heading) = (number("lat", 0.0).clamp(-90.0, 90.0).to_radians(), number("lon", 0.0).to_radians(), number("heading", 0.0));
+            let (snap, terrain) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), Arc::clone(&guard.terrain))
+            };
+            let radius_km = f64::from(snap.params.planet.radius_km);
+            let length_km = number("km", 40.0).clamp(0.5, 3.1 * radius_km);
+            let depth_km = query.get("depth").and_then(|s| s.parse::<f32>().ok()).filter(|d| d.is_finite()).map(|d| d.clamp(0.05, 0.99 * radius_km as f32));
+            // To the right of the screen for a camera of this heading, as in app.js
+            let up = [lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()];
+            let north = [-lat.sin() * lon.cos(), lat.cos(), -lat.sin() * lon.sin()];
+            let east = [north[1] * up[2] - north[2] * up[1], north[2] * up[0] - north[0] * up[2], north[0] * up[1] - north[1] * up[0]];
+            let right = [0, 1, 2].map(|k| east[k] * heading.cos() - north[k] * heading.sin());
+            const WIDTH: usize = 720;
+            const ROWS: usize = 360;
+            let cut = app.tile_pool.install(|| section::slice(&snap, &terrain, up, right, length_km, depth_km, WIDTH, ROWS));
+            let head = SliceResponse {
+                width: WIDTH,
+                rows: ROWS,
+                top_m: cut.top_m,
+                bottom_m: cut.bottom_m,
+                length_km,
+                rocks: Rock::ALL.iter().map(|r| (r.info().label, r.info().family.label_fr(), r.info().color)).collect(),
+                provinces: cut.columns.iter().map(|c| c.rock.suite.label_fr()).collect(),
+            };
+            let mut json = serde_json::to_vec(&head).unwrap_or_default();
+            json.resize(json.len().div_ceil(4) * 4, b' ');
+            let mut buf = (json.len() as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(&json);
+            for c in &cut.columns {
+                buf.extend_from_slice(&c.elevation_m.to_le_bytes());
+            }
+            buf.extend_from_slice(&cut.rocks);
+            send_bytes(req, buf);
+        }
+        (Method::Get, "/api/shell") => {
+            // Crust & top of the mantle along the meridian of `lon`, from the south to the north pole:
+            // size (2 x u32), altitudes (f32), then colors by rows of growing depth.
+            let lon = query.get("lon").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0);
+            let (snap, terrain) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), Arc::clone(&guard.terrain))
+            };
+            const WIDTH: usize = 1024;
+            const ROWS: usize = 192;
+            let (columns, colors) = app.tile_pool.install(|| section::shell(&snap, &terrain, lon, WIDTH, ROWS));
+            let mut buf = Vec::with_capacity(8 + 4 * WIDTH + colors.len());
+            buf.extend_from_slice(&(WIDTH as u32).to_le_bytes());
+            buf.extend_from_slice(&(ROWS as u32).to_le_bytes());
+            for c in &columns {
+                buf.extend_from_slice(&c.elevation_m.to_le_bytes());
+            }
+            buf.extend_from_slice(&colors);
+            send_bytes(req, buf);
+        }
+        (Method::Get, "/api/wind-field") | (Method::Get, "/api/current-field") => {
+            // Equirectangular grid of (u_east, v_north) f32 in m/s for 3D WebGL2 streamlines.
+            // Boundary currents are far narrower than winds and need a finer grid.
+            let is_current = path == "/api/current-field";
+            let snap = {
+                let guard = state.lock().unwrap();
+                Arc::clone(&guard.snapshot)
+            };
+            let (w, h): (u32, u32) = if is_current { (720, 360) } else { (180, 90) };
+            let field = if is_current { &snap.ocean.current } else { &snap.atmo_ocean.wind_vec };
+            let mut buf = Vec::with_capacity(8 + (w as usize) * (h as usize) * 8);
+            buf.extend_from_slice(&w.to_le_bytes());
+            buf.extend_from_slice(&h.to_le_bytes());
+            let mut hint = 0usize;
+            for py in 0..h {
+                let lat = std::f32::consts::FRAC_PI_2
+                    - ((py as f32 + 0.5) / h as f32) * std::f32::consts::PI;
+                for px in 0..w {
+                    let lon = ((px as f32 + 0.5) / w as f32) * 2.0 * std::f32::consts::PI
+                        - std::f32::consts::PI;
+                    let dir = Vec3::from_lat_lon(lat, lon);
+                    let (nearest, weights) = snap.mesh.sample_weights_from(dir, hint);
+                    hint = nearest;
+                    let mut wv = Vec3::ZERO;
+                    for &(ci, wt) in &weights {
+                        wv = wv + field[ci] * wt;
+                    }
+                    let (east, north) = dir.tangent_basis();
+                    buf.extend_from_slice(&wv.dot(east).to_le_bytes());
+                    buf.extend_from_slice(&wv.dot(north).to_le_bytes());
+                }
+            }
+            let resp = Response::from_data(buf)
+                .with_header(header("Content-Type", "application/octet-stream"))
+                .with_header(header("Cache-Control", "no-store"));
+            let _ = req.respond(resp);
+        }
+        (Method::Get, "/api/weather") => {
+            // What clouds, fog & gases depend on, see clouds.js. Size of an equirectangular grid & number of
+            // volcanoes (u32); 4 bytes per point: humidity, fog of cold coasts, temperature (-50 to 50 deg C),
+            // altitude (0 to 8000 m); then the volcanoes, 5 x f32 each.
+            let (snap, terrain) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), Arc::clone(&guard.terrain))
+            };
+            const WIDTH: usize = 512;
+            const HEIGHT: usize = 256;
+            let fuming = terrain.volcanoes.fuming();
+            let mut buf = Vec::with_capacity(12 + 4 * WIDTH * HEIGHT + 20 * fuming.len());
+            for n in [WIDTH, HEIGHT, fuming.len()] {
+                buf.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+            let mut hint = 0usize;
+            for y in 0..HEIGHT {
+                let lat = std::f32::consts::PI * (0.5 - (y as f32 + 0.5) / HEIGHT as f32);
+                for x in 0..WIDTH {
+                    let lon = std::f32::consts::PI * (2.0 * (x as f32 + 0.5) / WIDTH as f32 - 1.0);
+                    let (nearest, weights) = snap.mesh.sample_weights_from(Vec3::from_lat_lon(lat, lon), hint);
+                    hint = nearest;
+                    let mix = |v: &[f32]| weights.iter().map(|&(i, w)| v[i] * w).sum::<f32>();
+                    let here = [mix(&snap.climate.moisture), mix(&snap.atmo_ocean.coastal_fog), mix(&snap.climate.temperature_c) / 100.0 + 0.5, mix(&snap.elevation.elevation_m) / 8000.0];
+                    buf.extend(here.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                }
+            }
+            for (pos, crater, strength) in fuming {
+                for v in [pos.x, pos.y, pos.z, crater, strength] {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            send_bytes(req, buf);
+        }
+        (Method::Get, "/api/flat-map") => {
+            let proj = Projection::from_str(
+                query
+                    .get("projection")
+                    .map(String::as_str)
+                    .unwrap_or("robinson"),
+            );
+            let layer = RenderLayer::from_str(
+                query.get("layer").map(String::as_str).unwrap_or("physical"),
+            );
+            let width: u32 = query
+                .get("width")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2048);
+            let height: u32 = query
+                .get("height")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1024);
+
+            let (snap, terrain) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), Arc::clone(&guard.terrain))
+            };
+            match render_flat_map_png(&snap, &terrain, proj, layer, width, height) {
+                Ok(png) => {
+                    let resp = Response::from_data(png)
+                        .with_header(header("Content-Type", "image/png"))
+                        .with_header(header("Cache-Control", "no-store"));
+                    let _ = req.respond(resp);
+                }
+                Err(e) => send_error(req, 500, &e),
+            }
+        }
+        _ => send_error(req, 404, "Endpoint not found"),
+    }
+}
+
+fn main() {
+    let opening = window::start();
+    let mut pipeline = WorldPipeline::new();
+    let initial_params = WorldParams::default();
+    let initial_snapshot = Arc::new(pipeline.generate(initial_params));
+    println!(
+        "WorldForge ready — {} cells ({} tris) generated in {:.1} ms",
+        initial_snapshot.stats.cell_count,
+        initial_snapshot.stats.triangle_count,
+        initial_snapshot.stats.total_ms
+    );
+
+    // 0 = one thread per processor
+    let tile_pool = |threads: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            // Tiles of one level may have to compute the ground of coarser ones.
+            .stack_size(16 << 20)
+            .thread_name(|i| format!("tile-{i}"))
+            .start_handler(move |_| {
+                if threads == 1 {
+                    lower_thread_priority();
+                }
+            })
+            .build()
+            .expect("tile threads")
+    };
+    let app = Arc::new(App {
+        pipeline: Mutex::new(pipeline),
+        state: Mutex::new(AppState {
+            terrain: Arc::new(Terrain::new(&initial_snapshot)),
+            snapshot: initial_snapshot,
+            on_card: None,
+            version: 1,
+        }),
+        tile_cache: Mutex::new(TileCache::new(1)),
+        tile_pool: tile_pool(0),
+        tile_turns: Default::default(),
+        next_turn: AtomicUsize::new(0),
+        families: std::array::from_fn(|_| Mutex::new(())),
+        quiet_tile_pool: tile_pool(1),
+        generating: AtomicUsize::new(0),
+        card: OnceLock::new(),
+    });
+    {
+        let app = Arc::clone(&app);
+        std::thread::spawn(move || app.open_card());
+    }
+
+    let mut servers = Vec::new();
+    let (port, v4) = opening.map(window::Opening::ready).unwrap_or_else(|| {
+        // Another port allows a second instance, for instance to compare two versions.
+        let asked = std::env::var("WORLDFORGE_PORT").ok().and_then(|p| p.parse().ok());
+        let port: u16 = reload::resumed_port().or(asked).unwrap_or(8088);
+        let server = match reload::resumed_port() {
+            Some(port) => Server::from_listener(window::rebind(port), None),
+            None => Server::http(("127.0.0.1", port)),
+        };
+        let server = server.unwrap_or_else(|e| panic!("Port {port} indisponible : {e}"));
+        (port, Arc::new(server))
+    });
+    PORT.store(port, Ordering::Relaxed);
+    servers.push(v4);
+    if let Ok(v6) = Server::http(("::1", port)) {
+        servers.push(Arc::new(v6));
+    }
+    println!("Listening on http://127.0.0.1:{port} and http://localhost:{port}");
+
+    // 6 worker threads per listener so browser LoD tile requests stream concurrently.
+    let mut workers = Vec::new();
+    for server in servers {
+        for _ in 0..6 {
+            let srv = Arc::clone(&server);
+            let app = Arc::clone(&app);
+            workers.push(std::thread::spawn(move || {
+                for req in srv.incoming_requests() {
+                    handle_request(req, &app);
+                }
+            }));
+        }
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both run the same functions: only the rounding of a few mathematics may differ.
+    /// On 4/9/362/424, some pixels lie as near to two cells.
+    #[test]
+    fn the_card_draws_like_the_processor() {
+        let card = match Card::open(CARD_CODE) {
+            Ok(card) if !CARD_CODE.is_empty() => Arc::new(card),
+            _ => return println!("no graphics card to test"),
+        };
+        let world = WorldPipeline::new().generate(WorldParams::default());
+        let (terrain, own) = (Terrain::new(&world), Terrain::new(&world));
+        let on_card = CardWorld::new(&card, &world, &terrain);
+        for (face, level, x, y) in [(2u8, 0u8, 0u32, 0u32), (4, 3, 2, 2), (0, 6, 0, 25), (2, 9, 98, 196), (1, 10, 440, 440), (4, 9, 362, 424), (2, 14, 3155, 6295), (2, 16, 12620, 25180)] {
+            for layer in [RenderLayer::Physical, RenderLayer::Biomes] {
+                let theirs = on_card.tile(&world, &terrain, face, level, x, y, layer).expect("drawn by the card");
+                let ours = render_lod_tile_binary(&world, &own, face, level, x, y, layer);
+                assert_eq!(ours.len(), theirs.len(), "{face}/{level}/{x}/{y}");
+                let far = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count() as f64 / ours.len() as f64;
+                println!("{face}/{level}/{x}/{y} {layer:?}: {:.4} % of the bytes differ", 100.0 * far);
+                assert!(far < 0.01, "{face}/{level}/{x}/{y} {layer:?}: {:.2} % of the bytes differ", 100.0 * far);
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "world-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+image.workspace = true
+rayon.workspace = true
+world-core = { path = "../world-core" }
+world-sim = { path = "../world-sim" }
+
+[features]
+kernel = ["world-sim/kernel"]
