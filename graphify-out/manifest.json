@@ -18,9 +18,9 @@
     "semantic_hash": ""
   },
   "crates/world-app/src/main.rs": {
-    "mtime": 1798651909.3727684,
-    "seen": 1798653624.033368,
-    "ast_hash": "840dea7e16d35e9adc24a84710589b69",
+    "mtime": 1798659904.2702124,
+    "seen": 1798660165.7570984,
+    "ast_hash": "61b7de36465f1b9e40aaad3b149aa53b",
     "semantic_hash": ""
   },
   "crates/world-core/Cargo.toml": {
@@ -336,9 +336,9 @@
     "semantic_hash": ""
   },
   "static/app.js": {
-    "mtime": 1798652137.1357934,
-    "seen": 1798653624.033368,
-    "ast_hash": "bbf8deac1425ce510520fd9f3ccd0889",
+    "mtime": 1798659926.335923,
+    "seen": 1798660165.7570984,
+    "ast_hash": "467a7578d8bad431aa25b8a5e820abb1",
     "semantic_hash": ""
   },
   "static/geology.js": {
@@ -402,9 +402,9 @@
     "semantic_hash": ""
   },
   "crates/world-app/src/window.rs": {
-    "mtime": 1798526814.5843,
-    "seen": 1798526879.9958398,
-    "ast_hash": "59822ad9e9e4ef39ed9e1e9fcb342c0a",
+    "mtime": 1798659893.9771235,
+    "seen": 1798660165.7570984,
+    "ast_hash": "7aaf54e7e3e1d9f3c660df6b582feaa0",
     "semantic_hash": ""
   },
   "crates/world-kernel/Cargo.toml": {
@@ -540,9 +540,9 @@
     "semantic_hash": ""
   },
   "static/sketch.js": {
-    "mtime": 1798652221.8889012,
-    "seen": 1798653624.033368,
-    "ast_hash": "899b945913a2099fe4074425b1137531",
+    "mtime": 1798659926.3364334,
+    "seen": 1798660165.7570984,
+    "ast_hash": "949fb4c4d05796b93c3db5b51540d835",
     "semantic_hash": ""
   }
 }

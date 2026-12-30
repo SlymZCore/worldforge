@@ -7,6 +7,7 @@ mod window;
 
 use serde::Serialize;
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -82,7 +83,7 @@ impl App {
             Ok(card) => {
                 let _ = self.card.set(Arc::new(card));
                 // No generation may slip in between.
-                let _pipeline = self.pipeline.lock().unwrap();
+                let _pipeline = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
                 let (snapshot, terrain) = {
                     let s = self.state.lock().unwrap();
                     (Arc::clone(&s.snapshot), Arc::clone(&s.terrain))
@@ -535,9 +536,15 @@ fn handle_request(mut req: Request, app: &App) {
                 }
             };
             app.generating.fetch_add(1, Ordering::Relaxed);
-            let mut pipeline = pipeline.lock().unwrap();
-            let snap = Arc::new(pipeline.generate(params));
+            let mut pipeline = pipeline.lock().unwrap_or_else(|e| e.into_inner());
+            let made = catch_unwind(AssertUnwindSafe(|| pipeline.generate(params)));
             app.generating.fetch_sub(1, Ordering::Relaxed);
+            let Ok(snap) = made.map(Arc::new) else {
+                // Its caches may be half made.
+                *pipeline = WorldPipeline::new();
+                send_error(req, 500, "La simulation s'est arrêtée sur une erreur.");
+                return;
+            };
             let terrain = Arc::new(Terrain::new(&snap));
             let on_card = app.send(&snap, &terrain);
             let mut guard = state.lock().unwrap();
@@ -608,7 +615,7 @@ fn handle_request(mut req: Request, app: &App) {
                     // Once the first is done, the others go on together.
                     let _family = first.filter(|_| orphan());
                     let turn = app.next_turn.fetch_add(1, Ordering::Relaxed) % app.tile_turns.len();
-                    let _turn = app.tile_turns[turn].lock().unwrap();
+                    let _turn = app.tile_turns[turn].lock().unwrap_or_else(|e| e.into_inner());
                     app.tile_pool.install(draw)
                 };
                 let arc = Arc::new(rendered);
@@ -669,7 +676,7 @@ fn handle_request(mut req: Request, app: &App) {
         }
         (Method::Get, "/api/probe") => {
             let angle = |name: &str, max: f64| {
-                let v = query.get(name).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let v = query.get(name).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0);
                 v.clamp(-max, max)
             };
             let (lat_deg, lon_deg) = (angle("lat", 90.0), angle("lon", 180.0));
@@ -915,6 +922,13 @@ fn handle_request(mut req: Request, app: &App) {
     }
 }
 
+/// Answers requests one after the other. A panic only concerns one of them, which gets an error 500 as it is dropped.
+fn serve(server: &Server, answer: impl Fn(Request)) {
+    for req in server.incoming_requests() {
+        let _ = catch_unwind(AssertUnwindSafe(|| answer(req)));
+    }
+}
+
 fn main() {
     let opening = window::start();
     let mut pipeline = WorldPipeline::new();
@@ -977,6 +991,7 @@ fn main() {
         (port, Arc::new(server))
     });
     PORT.store(port, Ordering::Relaxed);
+    window::STARTED.store(true, Ordering::Relaxed);
     servers.push(v4);
     if let Ok(v6) = Server::http(("::1", port)) {
         servers.push(Arc::new(v6));
@@ -989,11 +1004,7 @@ fn main() {
         for _ in 0..6 {
             let srv = Arc::clone(&server);
             let app = Arc::clone(&app);
-            workers.push(std::thread::spawn(move || {
-                for req in srv.incoming_requests() {
-                    handle_request(req, &app);
-                }
-            }));
+            workers.push(std::thread::spawn(move || serve(&srv, |req| handle_request(req, &app))));
         }
     }
     for w in workers {
@@ -1004,6 +1015,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_only_concerns_its_request() {
+        use std::io::{Read, Write};
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let address = server.server_addr().to_ip().unwrap();
+        let worker = std::thread::spawn({
+            let server = Arc::clone(&server);
+            move || {
+                serve(&server, |req| {
+                    assert_ne!(req.url(), "/panic");
+                    send_json(req, &true);
+                })
+            }
+        });
+        for (path, status) in [("/panic", "500"), ("/panic", "500"), ("/", "200")] {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert_eq!(answer.split(' ').nth(1), Some(status), "{path}: {answer}");
+        }
+        server.unblock();
+        worker.join().unwrap();
+    }
 
     /// Both run the same functions: only the rounding of a few mathematics may differ.
     /// On 4/9/362/424, some pixels lie as near to two cells.

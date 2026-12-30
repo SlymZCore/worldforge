@@ -1718,6 +1718,7 @@ function pumpTileQueue() {
     const lost = setTimeout(() => controller.abort(), TILE_TIMEOUT_MS);
     fetch(url, { signal: controller.signal })
       .then((res) => {
+        if (res.status === 409 && job.ver === state.version) followWorld();
         if (!res.ok) throw new Error("tile fetch failed");
         return res.arrayBuffer();
       })
@@ -2599,10 +2600,22 @@ function readParamsFromControls() {
   return p;
 }
 
-// `true` once the new world is there.
-async function generateWorld() {
+// `true` once the new world is there. One is made at a time: what is asked meanwhile waits, then only the newest
+// settings are used. The server would make all the worlds asked for, in any order.
+let making = null, waiting = null;
+function generateWorld() {
+  if (!making) return (making = makeWorld().finally(() => { making = null; }));
+  waiting ??= making.catch(() => {}).then(() => {
+    waiting = null;
+    return generateWorld();
+  });
+  return waiting;
+}
+
+async function makeWorld() {
   setToast("Simulation…");
   try {
+    const base = state.params;
     const params = readParamsFromControls();
     const res = await fetch("/api/generate", {
       method: "POST",
@@ -2616,7 +2629,8 @@ async function generateWorld() {
       return false;
     }
     const data = await res.json();
-    state.params = data.params;
+    // A preset or a sketch chosen meanwhile is for the next world.
+    if (state.params === base) state.params = data.params;
     state.version = data.version;
     updateStatsUI(data.stats);
     showSketchState(data.params);
@@ -2624,6 +2638,28 @@ async function generateWorld() {
     return true;
   } finally {
     setToast(null);
+  }
+}
+
+function adoptWorld({ params, version, stats }) {
+  state.params = params;
+  state.version = version;
+  syncControlsFromParams(params);
+  updateStatsUI(stats);
+  fetchFlowFields();
+}
+
+// All windows share the world of the server: shows the one that another window has made.
+let following = false;
+async function followWorld() {
+  if (following || making) return;
+  following = true;
+  try {
+    const res = await fetch("/api/state");
+    const world = res.ok ? await res.json() : null;
+    if (world && !making) adoptWorld(world);
+  } catch { /* the next tile refused asks again */ } finally {
+    following = false;
   }
 }
 
@@ -3196,8 +3232,6 @@ async function init() {
   ]);
   state.presets = await presetsRes.json();
   const initial = await stateRes.json();
-  state.params = initial.params;
-  state.version = initial.version || 1;
 
   const sel = document.getElementById("presetSelect");
   for (const p of state.presets) {
@@ -3207,9 +3241,7 @@ async function init() {
     sel.appendChild(opt);
   }
 
-  syncControlsFromParams(initial.params);
-  updateStatsUI(initial.stats);
-  fetchFlowFields();
+  adoptWorld(initial);
   requestAnimationFrame(renderLoop);
   await restoreAfterReload();
 }

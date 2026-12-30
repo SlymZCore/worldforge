@@ -460,7 +460,7 @@ document.getElementById("btnSketchGenerate").addEventListener("click", async () 
   const runs = encodeZones(sketch.zones);
   const params = structuredClone(before);
   params.sketch = { width: SKETCH_W, height: SKETCH_H, freedom: sketch.freedom, runs };
-  sketch.world = markOf(runs);
+  const world = sketch.world;
   closeSketch();
   clearTimeout(state.debounceTimer);
   stopTimelinePlayback();
@@ -470,10 +470,14 @@ document.getElementById("btnSketchGenerate").addEventListener("click", async () 
   try {
     done = await setGeologicalTime(0, true);
   } finally {
-    if (!done && state.params === params) {
+    // Marked before its world is there, a drawing would give way to that of the world before.
+    if (done) sketch.world = markOf(runs);
+    else if (state.params === params) {
+      sketch.world = world;
       state.params = before;
       syncControlsFromParams(before);
     }
+    saveDraft();
   }
 });
 

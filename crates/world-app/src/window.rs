@@ -57,7 +57,7 @@ const LOADING_PAGE: &str = r##"<!DOCTYPE html>
 "##;
 
 /// Set once the first world is there: later panics only concern one request.
-static STARTED: AtomicBool = AtomicBool::new(false);
+pub static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// The window, already on screen, and the listener that makes it wait.
 pub struct Opening {
@@ -71,7 +71,6 @@ impl Opening {
     pub fn ready(self) -> (u16, Arc<Server>) {
         self.server.unblock();
         let _ = self.waiting.join();
-        STARTED.store(true, Ordering::Relaxed);
         (self.port, self.server)
     }
 }
