@@ -6,6 +6,7 @@ use crate::mantle::Lie;
 use crate::palette::{lerp_rgb, scale_rgb};
 use crate::woods::{self, Land, Lay, BROAD, OCTAVES, PATCH_M, PATCH_STEP, RELIEF_SEEN_M};
 use rayon::prelude::*;
+use world_core::hand::by_hand;
 use world_core::math::{lerp, smoothstep, Vec3};
 use world_core::noise::Noise3D;
 use world_core::rock::RockFamily;
@@ -181,6 +182,17 @@ fn flora_of(b: Biome) -> Flora {
     }
 }
 
+/// What trees planted by hand make of a land too dry or cold for woods.
+fn planted(temp_c: f32, humidity: f32) -> Biome {
+    match (temp_c, humidity) {
+        (..5.0, _) => Biome::BorealForest,
+        (..14.0, _) => Biome::TemperateForest,
+        (..20.0, _) => Biome::Mediterranean,
+        (_, ..0.5) => Biome::Savanna,
+        _ => Biome::TropicalSeasonalForest,
+    }
+}
+
 /// Colors of dense woods & of meadows in a climate. Biomes have borders, climates do not: colors taken from
 /// biomes would draw lines across the land. Columns go from cold to hot, rows from dry to wet.
 fn climate_colors(temp_c: f32, humidity: f32) -> ([u8; 3], [u8; 3]) {
@@ -307,11 +319,15 @@ impl Cover {
         (canopy, lerp_rgb(meadow, [116, 106, 78], 0.40 * self.open))
     }
 
-    pub fn paint(&self, c: [u8; 3], pixel_m: f32) -> [u8; 3] {
+    /// `trees` & `grass` are what was changed by hand.
+    pub fn paint(&self, c: [u8; 3], pixel_m: f32, trees: f32, grass: f32) -> [u8; 3] {
         let share = self.canopy();
         let (canopy, floor) = self.colors();
         let plants = lerp_rgb(floor, canopy, share);
         let seen = smoothstep(SEEN_FROM_M, 0.25 * SEEN_FROM_M, pixel_m);
+        // The colors of the climate know nothing of what was planted or cut.
+        let c = lerp_rgb(c, if trees > 0.0 { canopy } else { floor }, 0.8 * trees.abs());
+        let c = if grass > 0.0 { lerp_rgb(c, floor, 0.7 * grass * (1.0 - share)) } else { lerp_rgb(c, [142, 122, 94], -0.85 * grass * (1.0 - share)) };
         // Open ground keeps more of the colors of its climate, which change without a limit.
         lerp_rgb(c, plants, (self.trees + self.grass).min(1.0) * lerp(0.45, 0.82, share) * seen)
     }
@@ -496,13 +512,15 @@ impl CoverGrid {
         let (x, y) = (px + 1, py + 1);
         let n = self.climate(x, y);
         let spot = self.spots[y * self.pad + x];
+        let own = s.hand.trees;
         let biome = self.biome(x, y, &spot);
+        let biome = if own > 0.3 && flora_of(biome).open { planted(s.temp_c, n.humidity) } else { biome };
         let lay = self.lay(x, y);
-        let favor = lay.favor(s.temp_c, n.humidity) * self.relief_seen;
+        let favor = lay.favor(s.temp_c, n.humidity) * self.relief_seen * (1.0 - own.abs());
         // Trees gather along the water.
         let mild = smoothstep(-1.0, 6.0, s.temp_c);
         let bare = 1.0 - s.beach.share.max(0.85 * s.beach.clear);
-        let trees = (n.trees + 0.35 * s.riparian * mild).min(0.97) * (1.0 - s.form.dune) * bare;
+        let trees = by_hand((n.trees + 0.35 * s.riparian * mild).min(0.97) * (1.0 - s.form.dune) * bare, own);
         // The relief decides first, chance next. Edges are sharp, but where trees reach their limits.
         let blur = 0.03 + 0.07 * smoothstep(4.0, 0.0, s.temp_c) + 0.04 * smoothstep(1.0, 0.5, n.humidity);
         let blur = blur.hypot(self.hidden);
@@ -516,9 +534,11 @@ impl CoverGrid {
         } else {
             scattered(edge)
         };
-        let wood = wood * (1.0 - 0.92 * spot.open) * bare;
+        let wood = wood * (1.0 - 0.92 * spot.open) * by_hand(bare, own);
         let grove = spot.grove * (1.0 + 1.8 * favor).clamp(0.2, 1.6);
-        Cover { trees, grass: n.grass * bare, wood, patch: spot.patch, grove, open: spot.open, young: spot.young, lay, tones: climate_colors(s.temp_c, n.humidity), biome }
+        // Woods planted in a desert are green all the same.
+        let humidity = n.humidity.max(0.8 * own.max(s.hand.grass));
+        Cover { trees, grass: by_hand(n.grass * bare, s.hand.grass), wood, patch: spot.patch, grove, open: spot.open, young: spot.young, lay, tones: climate_colors(s.temp_c, humidity), biome }
     }
 }
 
@@ -610,8 +630,8 @@ pub(crate) fn grow(level: u8, cover: &CoverGrid, samples: &[SampledPoint], pad: 
     let slope = (samples[i + 1].elev_m - samples[i - 1].elev_m).hypot(samples[i + pad].elev_m - samples[i - pad].elev_m) / (2.0 * pixel_m);
     let slope = if salt == 2 { slope.max(mesh_slope(samples, pad, px, py, pixel_m, 1)).max(mesh_slope(samples, pad, px, py, pixel_m, 2)) } else { slope };
     let c = cover.at(px, py, s);
-    // Nothing pierces deep snow but the largest stones.
-    let deep = Lie { steep: slope, lay: c.lay, ..Lie::default() }.mantle(s).snow;
+    // Nothing pierces deep snow but the largest stones, and trees planted by hand.
+    let deep = Lie { steep: slope, lay: c.lay, ..Lie::default() }.mantle(s).snow * if salt == 2 { 1.0 - s.hand.trees.max(0.0) } else { 1.0 };
     if deep > 0.0 && dice.roll() < deep * if salt == 3 { 0.95 } else { 1.0 } {
         return None;
     }
@@ -766,7 +786,7 @@ fn stone(s: &SampledPoint, slope: f32, small: bool, dice: &mut Dice) -> Option<(
     let erratic = 0.12 * s.glacial;
     let tor = 1.2 * s.form.dome;
     let chance = (0.015 + 0.40 * scree + 0.10 * bare + erratic + tor + 0.35 * s.micro.stone + 0.4 * s.bed.strand) * (0.25 + 0.75 * hard);
-    if dice.roll() > chance * if small { 1.0 } else { 0.55 } {
+    if dice.roll() > by_hand(chance * if small { 1.0 } else { 0.55 }, if s.hand.rocks > 0.0 { 0.4 * s.hand.rocks } else { s.hand.rocks }) {
         return None;
     }
     let size = if small { lerp(0.25, 1.1, dice.roll().powi(2)) } else { lerp(1.2, 3.5 + 4.0 * hard.min(scree + tor + s.glacial), dice.roll().powi(3)) };

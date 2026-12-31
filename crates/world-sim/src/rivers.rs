@@ -19,9 +19,11 @@
 use crate::erosion::{evaporation_capacity_mm, Drainage};
 use crate::lakes::WaterBalance;
 use crate::mouths::{Coast, Delta, Shore};
+use crate::refine::BROAD_RAD;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use crate::streams::{Segments, Bank, Soil, Tree, SPACING};
+use crate::tectonics::HEIGHTS;
 use std::sync::OnceLock;
 use world_core::math::{lerp, smoothstep, Vec3};
 use world_core::noise::Noise3D;
@@ -45,6 +47,10 @@ const HALF_WIDTH: f32 = 0.00064;
 const FADE: (f32, f32) = (0.012, 0.070);
 /// Coarsest pixels that show brooks, in radians (~1.5 km).
 const BROOK_PIXEL: f32 = 2.4e-4;
+/// The same with cells so fine that each one has a brook of its own already: finer pixels show those in between.
+pub fn brook_pixel(cell_rad: f32) -> f32 {
+    if cell_rad < BROAD_RAD { 0.45 * BROOK_PIXEL } else { BROOK_PIXEL }
+}
 /// Coarsest pixels that show rills, in radians (~40 m), how far each is felt (~500 m), and the
 /// slopes of the ravines they dig, in plains and among mountains.
 pub const RILL_PIXEL: f32 = 6.3e-6;
@@ -72,6 +78,22 @@ pub const CELL_ORDER: f32 = 3.0;
 /// plains and among mountains (rise over run), and reach of a river, in radians (~10 km).
 const VALLEY_RISE: ((f32, f32), (f32, f32)) = ((0.006, 0.075), (0.16, 0.68));
 pub(crate) const VALLEY_REACH: f32 = 1.6e-3;
+/// The same as far as a point may look around: one ring of cells.
+fn valley_reach(cell_rad: f32) -> f32 {
+    VALLEY_REACH.min(0.8 * cell_rad)
+}
+/// Orders that rivers have already won below ~60 km, where cells are finer.
+fn fine_orders(cell_rad: f32) -> f32 {
+    if cell_rad < BROAD_RAD { 2.0 } else { 0.0 }
+}
+/// Distance between springs in cells: about the same everywhere, though a fine cell must have one.
+fn spring_spacing(cell_rad: f32) -> f32 {
+    (SPACING * cell_rad.max(BROAD_RAD) / cell_rad).min(0.55)
+}
+/// Between the threads of rills, in distances between springs.
+fn rill_spacing(cell_rad: f32) -> f32 {
+    0.10 * (SPACING * cell_rad.max(BROAD_RAD)) / (spring_spacing(cell_rad) * cell_rad)
+}
 /// Valley sides of glaciers.
 const TROUGH_RISE: f32 = 0.9;
 /// Distance over which the relief of the hillsides above rivers grows (m).
@@ -166,6 +188,8 @@ struct Station {
     salt: f32,
     /// How freely it wanders: 1 almost everywhere, 0 where it flows into another river.
     loose: f32,
+    /// Height that the ground there owes to the brush (m).
+    lift_m: f32,
 }
 
 /// Way of one river through the last cell before the sea, as drawn.
@@ -279,24 +303,25 @@ fn divide_m(sides: &[Side], radius_m: f32, rise: f32) -> f32 {
             }
             let t = a.away * radius_m / gap_m.max(1.0);
             let hump = 4.0 * t * (1.0 - t) * gap_m * rise * lerp(0.08, 0.5, smoothstep(DIVIDE_M.0, DIVIDE_M.1, gap_m));
-            top_m = top_m.min(lerp(a.bed_m, b.bed_m, t) + 2.0 + hump + 500.0 * (1.0 - smoothstep(0.0, 0.6, facing)));
+            let over_m = lerp(a.over_m, b.over_m, t).max(0.0);
+            top_m = top_m.min(lerp(a.bed_m, b.bed_m, t) + 2.0 + hump + over_m + 500.0 * (1.0 - smoothstep(0.0, 0.6, facing)));
         }
     }
     top_m
 }
 
 /// Slack given to the highest ground far from a river (m), so that its hold fades out before its reach ends.
-fn beyond(away: f32, radius_m: f32) -> f32 {
-    1.3 * (away - 0.6 * VALLEY_REACH).max(0.0) * radius_m
+fn beyond(away: f32, reach: f32, radius_m: f32) -> f32 {
+    1.3 * (away - 0.6 * reach).max(0.0) * radius_m
 }
 
 /// How far the lowest ground allowed at a distance from a river sinks below the foot of its valley sides (m).
 /// Beds may lie above the country around: it goes down from them in long gentle slopes, and is free again
 /// before the reach of the river ends. `rise` is the slope of these sides.
-fn sag(away: f32, radius_m: f32, rise: f32) -> f32 {
+fn sag(away: f32, reach: f32, radius_m: f32, rise: f32) -> f32 {
     const FROM: f32 = 0.25;
-    let x = (away / VALLEY_REACH - FROM).max(0.0) / (1.0 - FROM);
-    x * x * (PERCH_M + rise * (1.0 - FROM) * VALLEY_REACH * radius_m)
+    let x = (away / reach - FROM).max(0.0) / (1.0 - FROM);
+    x * x * (PERCH_M + rise * (1.0 - FROM) * reach * radius_m)
 }
 
 /// Rills of the ground that feeds one brook: a tree of threads less than 1 m wide at their source.
@@ -337,6 +362,8 @@ struct Side {
     lift: f32,
     floor_m: f32,
     ceil_m: f32,
+    /// How much more the brush raised the ground at the point than along the river (m): the sides of the valley follow.
+    over_m: f32,
 }
 
 /// Influence of nearby rivers on one point.
@@ -525,6 +552,8 @@ pub fn flow_m3s(discharge: f32, radius_km: f32) -> f32 {
 /// How mountainous the ground is drawn, in `[0, 1]`, from the uplift, the altitude and the largest
 /// drop to a neighboring cell (m). High plateaus are flat: altitude alone makes no mountain.
 pub fn ruggedness(uplift_m: f32, elev_m: f32, drop_m: f32) -> f32 {
+    // High up, drops are only a share of what they were: ranges are as rugged there as elsewhere.
+    let drop_m = drop_m * lerp(1.0, 1.0 / HEIGHTS.1, smoothstep(0.9 * HEIGHTS.0, 1.1 * HEIGHTS.0, elev_m));
     let raised = smoothstep(350.0, 1600.0, uplift_m) * (0.10 + 0.90 * smoothstep(80.0, 450.0, drop_m));
     let carved = smoothstep(950.0, 2400.0, elev_m) * 0.75 * smoothstep(250.0, 800.0, drop_m);
     raised.max(carved) * smoothstep(20.0, 600.0, elev_m)
@@ -556,7 +585,7 @@ fn gathered(t: f32) -> f32 {
 
 /// Length of the stretch where a river of this size mixes with the sea (radians).
 fn tidal_rad(size: f32, cell_rad: f32) -> f32 {
-    (2.0 * HALF_WIDTH * size * TIDAL_WIDTHS).clamp(TIDAL.0 * cell_rad, TIDAL.1 * cell_rad)
+    (2.0 * HALF_WIDTH * size * TIDAL_WIDTHS).clamp(TIDAL.0 * cell_rad, TIDAL.1 * cell_rad.max(BROAD_RAD)).min(0.6 * cell_rad)
 }
 
 /// Turns of the meanders (radians) of a river of this size over a distance.
@@ -570,6 +599,8 @@ fn turns(run: f32, size: f32) -> f32 {
 /// The altitude of a cell is a mean between summits & valleys: rivers run near the lowest ground.
 pub fn grade_beds(mesh: &SphereMesh, h: &[f32], rugged: &[f32], water: &mut WaterBalance, radius_m: f32) -> Vec<f32> {
     let mut bed = vec![0.0f32; h.len()];
+    // The finer the cells, the less they hide: relief grows as the square root of distances, more or less.
+    let below = 0.66 * (mesh.avg_edge_rad / BROAD_RAD).min(1.0).powf(0.55);
     let mut lake_set = vec![false; water.lakes.lakes.len()];
     for &c in &water.drainage.order {
         let i = c as usize;
@@ -581,19 +612,21 @@ pub fn grade_beds(mesh: &SphereMesh, h: &[f32], rugged: &[f32], water: &mut Wate
             continue;
         }
         // Small rivers hang above the deep valleys of large ones.
-        let sunk = lerp(0.50, 1.0, smoothstep(0.002, 0.012, water.discharge[i].sqrt()));
-        let valley = h[i] * (1.0 - 0.66 * rugged[i] * sunk) - 4.0;
+        // On fine cells, each of the smallest streams has one of its own: as deep as the others, they would groove the land.
+        let size = water.discharge[i].sqrt();
+        let sunk = if mesh.avg_edge_rad < BROAD_RAD { lerp(0.10, 1.0, smoothstep(0.0010, 0.0085, size)) } else { lerp(0.50, 1.0, smoothstep(0.002, 0.012, size)) };
+        let valley = h[i] * (1.0 - below * rugged[i] * sunk) - 4.0;
         bed[i] = if r == i {
             valley.max(1.0)
         } else {
-            let below = if h[r] <= 0.0 { 0.5 } else { bed[r] };
+            let next_m = if h[r] <= 0.0 { 0.5 } else { bed[r] };
             let run = (mesh.positions[i] - mesh.positions[r]).length() * radius_m;
             let size = water.discharge[i].sqrt().max(SIZE_STREAM);
             // Mountain streams stay steeper than balance: rock resists.
-            let graded = below + graded_slope(size, rugged[i]) * run;
+            let graded = next_m + graded_slope(size, rugged[i]) * run;
             // Large rivers saw through what rises on their way, within limits.
             let canyon = 15.0 + (0.03 + 0.12 * rugged[i]) * h[i];
-            valley.min(graded.max(valley - canyon)).max(below + 0.5)
+            valley.min(graded.max(valley - canyon)).max(next_m + 0.5)
         };
         if let Some(k) = lake {
             lake_set[k] = true;
@@ -637,6 +670,10 @@ pub struct RiverNetwork {
     /// What tells whether each reach matters somewhere, and its segments
     bounds: Vec<Bounds>,
     lines: Vec<Segments<8>>,
+    /// Main rivers around cell `i`, for pixels wider than fine cells: `far[far_offsets[i]..far_offsets[i + 1]]`. Empty
+    /// if cells are wide enough themselves.
+    far_offsets: Vec<u32>,
+    far: Vec<u32>,
     /// See `wetness`.
     wetness: Vec<f32>,
     /// 1 for land cells without any sea around, 0 for the others.
@@ -657,7 +694,17 @@ pub struct RiverNetwork {
     perennial: Vec<f32>,
     ground_m: Vec<f32>,
     rugged: Vec<f32>,
-    trees: Vec<OnceLock<Box<Tree>>>,
+    trees: Trees,
+}
+
+/// Brooks of each cell, once someone looks at them. Copies start without any.
+#[derive(Debug)]
+struct Trees(Vec<OnceLock<Box<Tree>>>);
+
+impl Clone for Trees {
+    fn clone(&self) -> Self {
+        Self(vec![OnceLock::new(); self.0.len()])
+    }
 }
 
 /// Share of the year with water in the brooks of a cell, from the water of its own rain & what it yields.
@@ -717,11 +764,12 @@ impl RiverNetwork {
             .collect();
 
         // Fjords: glacial valleys of hilly coasts, dug below sea level from the shore inland.
+        let fjord_cells = (f32::from(FJORD_CELLS) * cell_rad.max(BROAD_RAD) / cell_rad) as u8;
         let mut sea_reach = vec![0u8; n];
         for &c in &drainage.order {
             let i = c as usize;
             let r = drainage.receiver[i] as usize;
-            let next = if h[r] <= 0.0 { FJORD_CELLS } else { sea_reach[r].saturating_sub(1) };
+            let next = if h[r] <= 0.0 { fjord_cells } else { sea_reach[r].saturating_sub(1) };
             let hilly = h[i] < 1800.0
                 && mesh.neighbors_of(i).iter().any(|&nb| h[nb as usize] > 500.0)
                 && water.lakes.lake_at(i).is_none();
@@ -732,7 +780,7 @@ impl RiverNetwork {
         let bed = |i: usize| match sea_reach[i] {
             0 => graded[i],
             // Shallower towards the head, and no deeper at the mouth than the sea floor in front.
-            k => -FJORD_DEPTH_M * (k as f32 / FJORD_CELLS as f32).powi(2),
+            k => -FJORD_DEPTH_M * (k as f32 / fjord_cells as f32).powi(2),
         };
         let plain_at = |i: usize| plain[i];
 
@@ -823,7 +871,7 @@ impl RiverNetwork {
             (0.5 * (sinuous[a] + sinuous[b]), 0.5 * (braided[a] + braided[b]))
         };
         let phase_between = |a: usize, b: usize| 0.5 * (phase[a] + phase[b]);
-        let order_of = |i: usize| CELL_ORDER + strahler[i] as f32;
+        let order_of = |i: usize| CELL_ORDER + strahler[i] as f32 - fine_orders(cell_rad);
         let traits = |i: usize| (traces.glacial[i], plain[i], order_of(i));
 
         // Halfway to the next cell the valley has the mean shape of both.
@@ -848,7 +896,7 @@ impl RiverNetwork {
                 sinuous: start_sinuous,
                 braided: start_braided,
                 flare: 0.0,
-                wet: wet[d], flow: perennial[d].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0,
+                wet: wet[d], flow: perennial[d].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
             }
         };
         let source = |i: usize| Station {
@@ -863,7 +911,7 @@ impl RiverNetwork {
             sinuous: sinuous[i],
             braided: 0.0,
             flare: 0.0,
-            wet: wet[i], flow: 0.0, pool: 0.0, salt: 0.0, loose: 1.0,
+            wet: wet[i], flow: 0.0, pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
         };
         // Rivers that flow into a cell: the one with the most water today, then the largest valley.
         let inflow_of = |i: usize| {
@@ -962,7 +1010,7 @@ impl RiverNetwork {
                         let flow = (start.flow * start.flow + mine * spring * gathered(t) + joined(&perennial)).max(0.0).sqrt();
                         let pos = if j == 0 { start.pos.normalize() } else if let (true, Some(trunk)) = (j == steps, trunk) { trunk.pos } else { to_course(at) };
                         let phase = stations.last().map_or(start.phase, |a| a.phase - turns((pos - a.pos).length(), (0.5 * (a.flow + flow)).max(0.0015)));
-                        let left = (1.0 - t) * len / (ESTUARY * cell_rad);
+                        let left = (1.0 - t) * len / (ESTUARY * cell_rad.max(BROAD_RAD)).min(0.6 * cell_rad);
                         // Tides slow it down: it wanders less & less, and its water mixes with that of the sea.
                         let tidal = if trunk.is_some() { 0.0 } else { smoothstep(tidal_rad(start.flow, cell_rad), 0.0, (1.0 - t) * len) };
                         let bed_m = if t < 0.5 { lerp(start.bed_m, half_bed_m, 2.0 * t) } else { lerp(half_bed_m, end_bed_m, 2.0 * t - 1.0) };
@@ -1002,6 +1050,7 @@ impl RiverNetwork {
             })
             .collect();
 
+        crate::stop::check();
         // Deltas: large rivers laden with sediment push that shore outwards, the largest first.
         let mut mouths: HashMap<usize, Vec<(Vec3, usize)>> = HashMap::new();
         for (i, laid) in &ends {
@@ -1026,15 +1075,26 @@ impl RiverNetwork {
             let laden = size > SIZE_DELTA && perennial[i].sqrt() > 0.5 * SIZE_DELTA && traces.glacial[i] <= 0.3 && h[i] <= 500.0
                 && hash01(i as u32 ^ 0x0DE17A) < DELTA_SHARE + smoothstep(0.03, 0.05, size);
             if let Some(stem) = laid.first_mut().filter(|s| laden && s.len() > 1 && s[s.len() - 1].stations[0].inland == 0.0) {
+                // Deltas keep their size, whatever that of cells.
+                let unit = cell_rad.max(BROAD_RAD);
                 let grown = smoothstep(SIZE_DELTA, 0.055, size);
                 let (mouth, sea) = (stem[stem.len() - 1].stations[0], stem.len() - 1);
                 // Its arms part from the river itself.
-                let head = lerp(DELTA_HEAD.0, DELTA_HEAD.1, grown) * cell_rad;
-                let (fork, _) = stem[..sea].iter().rev().flat_map(|r| [0.75, 0.5, 0.25, 0.0].map(|t| r.crossing(t)))
+                let head = lerp(DELTA_HEAD.0, DELTA_HEAD.1, grown) * unit;
+                // Across fine cells, the river that they part from comes from further up.
+                let mut upper: Vec<Reach> = Vec::new();
+                let mut below = i;
+                while unit > cell_rad && upper.len() < 6 && (stem[0].stations[0].pos - mouth.pos).length().max(upper.last().map_or(0.0, |r| (r.stations[0].pos - mouth.pos).length())) <= head {
+                    let Some(&c) = inflow_of(below).first() else { break };
+                    let Some(&main) = inflow_of(c).first() else { break };
+                    upper.push(Reach::curve(entry(main, c), node[c], entry(c, below)));
+                    below = c;
+                }
+                let (fork, _) = stem[..sea].iter().rev().chain(&upper).flat_map(|r| [0.75, 0.5, 0.25, 0.0].map(|t| r.crossing(t)))
                     .find(|(s, _)| (s.pos - mouth.pos).length() > head)
-                    .unwrap_or_else(|| stem[0].crossing(0.0));
-                let shore = Shore::around(&coast, mesh, i);
-                let near = near_cells(mesh, i, 2);
+                    .unwrap_or_else(|| upper.last().unwrap_or(&stem[0]).crossing(0.0));
+                let shore = Shore::as_wide(&coast, mesh, i, unit);
+                let near = near_cells(mesh, i, (2.0 * unit / cell_rad).round() as usize);
                 let others: Vec<Vec3> = near.iter().filter_map(|c| mouths.get(c)).flatten().filter(|m| m.1 != i || (m.0 - to_map(mouth.pos)).length() > 1e-6).map(|m| m.0).collect();
                 let mut around: Vec<u32> = near.iter().flat_map(|&c| delta_of[c].iter().copied()).collect();
                 around.sort_unstable();
@@ -1042,7 +1102,7 @@ impl RiverNetwork {
                 let built: Vec<&Delta> = around.iter().map(|&k| &deltas[k as usize]).collect();
                 let advance = lerp(DELTA_ADVANCE.0, DELTA_ADVANCE.1, grown);
                 let arms = 2 + (2.6 * grown + hash01(i as u32 ^ 0xA7)) as usize;
-                let far = (fork.pos - mouth.pos).length() > 0.05 * cell_rad;
+                let far = (fork.pos - mouth.pos).length() > 0.05 * unit;
                 if let Some(delta) = far.then(|| Delta::build(&shore, to_map(fork.pos), to_map(mouth.pos), advance, arms, &others, &built)).flatten() {
                     // Its arms end where the land does, as the maps draw it.
                     let tip = |angle: f32| {
@@ -1050,7 +1110,7 @@ impl RiverNetwork {
                         let land = |r: f32| {
                             let p = delta.at(r, angle);
                             let ground = coast.ground_m(mesh, p, i);
-                            let built = delta.cover(p, |p| ragged_edge(&coast.meander, p, cell_rad, COURSE_NYQUIST)).0;
+                            let built = delta.cover(p, |p| ragged_edge(&coast.meander, p, unit, COURSE_NYQUIST)).0;
                             ground + (3.0 - ground).max(0.0) * built > 0.0
                         };
                         (0..=60).map(|k| lerp(1.1 * to, from, k as f32 / 60.0)).find(|&r| land(r)).unwrap_or(to)
@@ -1059,34 +1119,49 @@ impl RiverNetwork {
                         r.stations.iter_mut().for_each(|s| { s.flare *= 0.25; s.salt = 0.0; });
                     }
                     let from = Station { flare: 0.25 * mouth.flare, salt: 0.0, ..mouth };
-                    stem[sea] = Reach::straight(from, to_course(delta.at(tip(0.0), 0.0)));
+                    // In several pieces where cells are so fine that one would span two of them
+                    let to = to_course(delta.at(tip(0.0), 0.0));
+                    let pieces = if unit > cell_rad { 3 } else { 1 };
+                    stem.pop();
+                    for k in 1..=pieces {
+                        let from = if k == 1 { from } else { stem[stem.len() - 1].stations[PIECES] };
+                        stem.push(Reach::straight(from, (from.pos + (to - from.pos) * (1.0 / (pieces + 1 - k) as f32)).normalize()));
+                    }
                     // Its water now meets the sea in front of the land it has built.
-                    let out_at_sea = |last: Station, angle: f32| Reach::plume(last, to_course(delta.at(tip(angle) + PLUME.1 * cell_rad, angle)), cell_rad);
-                    stem[sea].mix_with_the_sea();
-                    let last = stem[sea].stations[PIECES];
+                    let out_at_sea = |last: Station, angle: f32| Reach::plume(last, to_course(delta.at(tip(angle) + PLUME.1 * unit, angle)), unit);
+                    let end = stem.len() - 1;
+                    stem[end].mix_with_the_sea();
+                    let last = stem[end].stations[PIECES];
                     stem.push(out_at_sea(last, 0.0));
-                    let dry = |p: Vec3| delta.holds(p, 0.0) || !shore.is_sea(p);
+                    // More points of an arm are looked at across fine cells: some fall on the very line of the former shore.
+                    let slack = if unit > cell_rad { 0.045 } else { 0.0 };
+                    let dry = |p: Vec3| delta.holds(p, slack) || !shore.is_sea(p);
                     let share = 0.30 / delta.arms.len().max(2) as f32;
                     let mut branch = |from: Station, a: Vec3, via: Vec3, angle: f32, share: f32| {
                         let end = delta.at(tip(angle), angle);
-                        let line: Vec<Vec3> = (0..=2 * PIECES).map(|k| bend_at(a, via, end, k as f32 / (2 * PIECES) as f32).normalize()).collect();
+                        // In more pieces across fine cells, as above
+                        let half = if unit > cell_rad { 4 } else { 1 } * PIECES;
+                        let line: Vec<Vec3> = (0..=2 * half).map(|k| bend_at(a, via, end, k as f32 / (2 * half) as f32).normalize()).collect();
                         // An arm that would cross a bay on its way never formed.
                         let limit = 0.94 * delta.edges(angle).1;
                         if !line.iter().filter(|p| (**p - delta.apex).length() < limit).all(|&p| dry(p)) {
                             return None;
                         }
-                        let first = Station { size: size * share.sqrt(), flow: mouth.flow * share.sqrt(), inland: 0.0, glacial: 0.0, plain: 0.0, braided: 0.0, sinuous: 0.5, flare: 0.0, bed_m: from.bed_m.min(1.0), ..from };
+                        let first = Station { size: size * share.sqrt(), flow: mouth.flow * share.sqrt(), inland: 0.0, glacial: 0.0, plain: 0.0, braided: 0.0, sinuous: 0.5, flare: 0.0, ..from };
                         let mut stations = vec![first];
-                        for p in &line[1..] {
+                        // It parts at the level of the river, or it would dig a hole there, and is down to the sea halfway.
+                        let low_m = from.bed_m.min(1.0);
+                        for (k, p) in (1..).zip(&line[1..]) {
                             let a = stations[stations.len() - 1];
                             let pos = to_course(*p);
-                            stations.push(Station { pos, phase: a.phase - turns((pos - a.pos).length(), a.flow.max(0.0015)), bed_m: (a.bed_m - 0.03).max(0.5), ..a });
+                            stations.push(Station { pos, phase: a.phase - turns((pos - a.pos).length(), a.flow.max(0.0015)), bed_m: (lerp(from.bed_m, low_m, (k as f32 / half as f32).min(1.0)) - 0.03 * (k * PIECES) as f32 / half as f32).max(0.5), ..a });
                         }
-                        let mut halves = [Reach::along(&stations[..=PIECES]), Reach::along(&stations[PIECES..])];
-                        halves[1].mix_with_the_sea();
-                        halves.iter().for_each(|r| place(r, i));
-                        place(&out_at_sea(halves[1].stations[PIECES], angle), i);
-                        Some((stations[PIECES], line[PIECES]))
+                        let mut arm: Vec<Reach> = (0..2 * half / PIECES).map(|k| Reach::along(&stations[k * PIECES..=(k + 1) * PIECES])).collect();
+                        let last = arm.len() - 1;
+                        arm[last].mix_with_the_sea();
+                        arm.iter().for_each(|r| place(r, i));
+                        place(&out_at_sea(arm[last].stations[PIECES], angle), i);
+                        Some((stations[half], line[half]))
                     };
                     for &angle in delta.arms.iter().filter(|a| **a != 0.0) {
                         let r = tip(angle);
@@ -1094,14 +1169,21 @@ impl RiverNetwork {
                         // The arms of the largest rivers part again.
                         let turn = angle + angle.signum() * 0.24;
                         let (old, new) = delta.edges(turn);
-                        if size > 0.032 && new - old > 0.2 * advance * cell_rad {
+                        if size > 0.032 && new - old > 0.2 * advance * unit {
                             branch(half, at, delta.at(0.78 * tip(turn), lerp(angle, turn, 0.55)), turn, 0.5 * share);
                         }
                     }
                     ends_in_delta[i] = true;
+                    let mut under: Vec<usize> = Vec::new();
+                    if unit > cell_rad {
+                        // Every cell it reaches
+                        let far = 1.25 * (0..=16).map(|k| delta.edges(-1.2 + 0.15 * k as f32).1).fold(0.0, f32::max) + 0.6 * cell_rad;
+                        let first = mesh.nearest_cell_from(delta.apex, i);
+                        under = near_cells(mesh, first, (1.2 * far / cell_rad) as usize + 1);
+                        under.retain(|&c| (mesh.positions[c] - delta.apex).length() < far);
+                    }
                     let edges = (0..=16).map(|k| -1.2 + 0.15 * k as f32).flat_map(|a| { let r = delta.edges(a).1; [delta.at(r, a), delta.at(0.5 * r, a)] });
-                    for p in edges.chain([delta.apex]) {
-                        let cell = mesh.nearest_cell_from(p, i);
+                    for cell in edges.chain([delta.apex]).map(|p| mesh.nearest_cell_from(p, i)).chain(under) {
                         if !delta_of[cell].contains(&(deltas.len() as u32)) {
                             delta_of[cell].push(deltas.len() as u32);
                         }
@@ -1118,18 +1200,10 @@ impl RiverNetwork {
             }
         }
 
-        let mut pools = 0;
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut reaches: Vec<Reach> = Vec::new();
-        let mut own_count = Vec::with_capacity(n);
-        for i in 0..n {
-            if i > 0 {
-                own_count.push((reaches.len() - offsets[i - 1] as usize) as u8);
-                reaches.append(&mut placed[i - 1]);
-            }
-            offsets.push(reaches.len() as u32);
+        // Rivers of each cell, on all threads
+        let lay = |i: usize, reaches: &mut Vec<Reach>, pools: &mut usize| {
             if ends_here(i) {
-                continue;
+                return;
             }
             if h[i] <= 0.0 {
                 // Only fjords go on here: other rivers have met the shore.
@@ -1151,12 +1225,12 @@ impl RiverNetwork {
                         sinuous,
                         braided,
                         flare: 0.0,
-                        wet: wet[d], flow: perennial[d].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0,
+                        wet: wet[d], flow: perennial[d].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
                     };
                     let first = Station { pos: start, bed_m: -FJORD_SILL_M, phase: phase_between(d, i), ..end };
                     reaches.push(Reach::curve(first, (start + node[i]) * 0.5, end));
                 }
-                continue;
+                return;
             }
             let r = drainage.receiver[i] as usize;
             let size = discharge[i].sqrt();
@@ -1179,12 +1253,12 @@ impl RiverNetwork {
                         sinuous,
                         braided,
                         flare: 0.0,
-                        wet: wet[d], flow: perennial[d].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0,
+                        wet: wet[d], flow: perennial[d].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
                     };
                     let first = Station { pos: start, bed_m: outlet_m[d], phase: phase_between(d, i), ..end };
                     reaches.push(Reach::curve(first, (start + node[i]) * 0.5, end));
                 }
-                continue;
+                return;
             }
             let to_sea = h[r] <= 0.0;
             let (_, _, order) = traits(i);
@@ -1202,7 +1276,7 @@ impl RiverNetwork {
                 sinuous: end_sinuous,
                 braided: end_braided,
                 flare: 0.0,
-                wet: wet[i], flow: perennial[i].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0,
+                wet: wet[i], flow: perennial[i].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
             };
             if donors[i].is_empty() {
                 let source = source(i);
@@ -1210,7 +1284,7 @@ impl RiverNetwork {
             }
             // The largest river goes through; the others flow into it one after the other.
             let inflow = inflow_of(i);
-            let Some((&main, others)) = inflow.split_first() else { continue };
+            let Some((&main, others)) = inflow.split_first() else { return };
             let mut stem = Reach::curve(entry(main, i), node[i], end).through(halfway[i]);
             if !still(i) {
                 stem = stem.settle(|p| drawn_m(p, i));
@@ -1226,8 +1300,10 @@ impl RiverNetwork {
                 && (0.003..0.035).contains(&size)
                 && water.lakes.lake_at(i).is_none()
                 && water.lakes.lake_at(r).is_none();
-            if suitable && hash01(i as u32 ^ 0x1A4E) < POOL_SHARE {
-                let wide = lerp(POOL.0, POOL.1, hash01(i as u32 ^ 0x77B1));
+            // As many along a valley, however short its reaches: the shorter, the narrower too.
+            let grain = (cell_rad / BROAD_RAD).min(1.0);
+            if suitable && hash01(i as u32 ^ 0x1A4E) < POOL_SHARE * grain {
+                let wide = lerp(POOL.0, POOL.1, hash01(i as u32 ^ 0x77B1)) * grain.sqrt();
                 let level = stem.stations[PIECES - 1].bed_m;
                 for (s, shape) in stem.stations.iter_mut().zip(POOL_SHAPE) {
                     s.pool = wide * shape;
@@ -1235,7 +1311,7 @@ impl RiverNetwork {
                         s.bed_m = level;
                     }
                 }
-                pools += 1;
+                *pools += 1;
             }
             // Tributaries of each side meet it one after the other, as they come.
             let turn = |p: Vec3| {
@@ -1301,10 +1377,34 @@ impl RiverNetwork {
                 reaches.push(if still(i) { reach } else { reach.settle(|p| drawn_m(p, i)) });
             }
             reaches.push(stem);
+        };
+        const RUN: usize = 4096;
+        let parts: Vec<(Vec<Reach>, Vec<(u8, u32)>, usize)> = (0..n.div_ceil(RUN))
+            .into_par_iter()
+            .map(|run| {
+                let (mut laid, mut counts, mut pools) = (Vec::new(), Vec::with_capacity(RUN), 0);
+                for i in run * RUN..n.min((run + 1) * RUN) {
+                    let first = laid.len();
+                    lay(i, &mut laid, &mut pools);
+                    let own = laid.len() - first;
+                    laid.extend_from_slice(&placed[i]);
+                    counts.push((own as u8, (laid.len() - first) as u32));
+                }
+                (laid, counts, pools)
+            })
+            .collect();
+        let pools = parts.iter().map(|p| p.2).sum();
+        let (mut offsets, mut own_count) = (vec![0u32], Vec::with_capacity(n));
+        for &(own, all) in parts.iter().flat_map(|p| &p.1) {
+            own_count.push(own);
+            offsets.push(offsets[offsets.len() - 1] + all);
         }
-        own_count.push((reaches.len() - offsets[n - 1] as usize) as u8);
-        reaches.append(&mut placed[n - 1]);
-        offsets.push(reaches.len() as u32);
+        let mut reaches: Vec<Reach> = parts.into_par_iter().flat_map_iter(|p| p.0).collect();
+        if !coast.hand.is_empty() {
+            let touched = |s: &Station| coast.hand.nears(s.pos.normalize());
+            reaches.par_iter_mut().flat_map_iter(|r| &mut r.stations).filter(|s| touched(s)).for_each(|s| s.lift_m = coast.touch(to_map(s.pos)).lift_m);
+        }
+        let (far_offsets, far) = if fine_orders(cell_rad) > 0.0 { main_rivers(mesh, &offsets, &reaches) } else { (Vec::new(), Vec::new()) };
         Self {
             receiver: drainage.receiver.clone(),
             discharge,
@@ -1320,9 +1420,11 @@ impl RiverNetwork {
             coast,
             offsets,
             own: own_count,
-            bounds: reaches.iter().map(|r: &Reach| r.bounds).collect(),
-            lines: reaches.iter().map(|r| Segments::new(&r.stations.map(|s| s.pos), 1e-20)).collect(),
+            bounds: reaches.par_iter().map(|r| r.bounds).collect(),
+            lines: reaches.par_iter().map(|r| Segments::new(&r.stations.map(|s| s.pos), 1e-20)).collect(),
             reaches,
+            far_offsets,
+            far,
             wetness: (0..n).map(|i| wetness(local[i], yields[i])).collect(),
             landlocked: (0..n)
                 .map(|i| (h[i] > 0.0 && mesh.neighbors_of(i).iter().all(|&nb| h[nb as usize] > 0.0)) as u8 as f32)
@@ -1342,7 +1444,7 @@ impl RiverNetwork {
             perennial,
             ground_m: h.clone(),
             rugged: rugged.to_vec(),
-            trees: vec![OnceLock::new(); n],
+            trees: Trees(vec![OnceLock::new(); n]),
         }
     }
 
@@ -1372,7 +1474,7 @@ impl RiverNetwork {
     #[inline]
     fn tree(&self, _mesh: &SphereMesh, cell: usize) -> &Tree {
         static NONE: Tree = Tree::none();
-        match self.trees[cell].get() {
+        match self.trees.0[cell].get() {
             Some(tree) => tree,
             None => {
                 world_core::missing(1 << 63 | cell as u64);
@@ -1381,13 +1483,14 @@ impl RiverNetwork {
         }
     }
 
-    /// The same without any tree.
-    pub fn bare(&self) -> Self {
-        Self { trees: vec![OnceLock::new(); self.trees.len()], ..self.clone() }
+    /// Memory that a copy takes, or a little more.
+    pub fn bytes(&self) -> usize {
+        const REACH: usize = size_of::<Reach>() + size_of::<Bounds>() + size_of::<Segments<8>>();
+        (64 << 20) + self.reaches.len() * REACH + self.receiver.len() * 200
     }
     /// Slots of the trees of some cells, already grown.
     pub fn slots(&self, cells: &[usize]) -> Slots {
-        Slots(cells.iter().map(|&c| self.trees[c].clone()).collect())
+        Slots(cells.iter().map(|&c| self.trees.0[c].clone()).collect())
     }
     /// Bytes of a slot without any tree.
     pub fn empty_slot(&self) -> Vec<u8> {
@@ -1399,7 +1502,7 @@ impl RiverNetwork {
     }
     /// Where the first slot is.
     pub fn first_slot(&self) -> *const u8 {
-        self.trees.as_ptr() as *const u8
+        self.trees.0.as_ptr() as *const u8
     }
     pub fn grow_tree(&self, mesh: &SphereMesh, cell: usize) {
         self.grown(mesh, cell);
@@ -1416,7 +1519,7 @@ impl RiverNetwork {
 
     #[cfg(not(feature = "kernel"))]
     fn tree(&self, mesh: &SphereMesh, cell: usize) -> &Tree {
-        self.trees[cell].get_or_init(|| {
+        self.trees.0[cell].get_or_init(|| {
             let reaches = |i: usize| {
                 let all = &self.reaches[self.offsets[i] as usize..self.offsets[i + 1] as usize];
                 all.iter().filter(|r| r.stations[0].inland > 0.0)
@@ -1460,9 +1563,14 @@ impl RiverNetwork {
                 climb_m: &|below, run, size| below + 1.8 * graded_slope(size.max(SIZE_BROOK.0), rugged) * run * self.radius_m,
                 turns: &turns,
                 downhill: None,
-                reach: VALLEY_REACH, spacing: SPACING,
+                reach: valley_reach(self.cell_rad), spacing: spring_spacing(self.cell_rad),
             });
             tree.index_springs(RILL_REACH);
+            if !self.coast.hand.is_empty() {
+                for p in tree.streams.iter_mut().flat_map(|s| &mut s.points) {
+                    p.lift_m = self.coast.touch(drawn_at(self.cell_rad, &self.coast.meander, p.pos, BROOK_NYQUIST)).lift_m;
+                }
+            }
             Box::new(tree)
         })
     }
@@ -1477,7 +1585,7 @@ impl RiverNetwork {
     pub fn grow_rills(&self, mesh: &SphereMesh, cell: usize, spring: usize, ground_m: &dyn Fn(Vec3) -> f32) -> Rills {
         let tree = self.tree(mesh, cell);
         let center = tree.lift(tree.springs[spring]);
-        let cell_rad = SPACING * self.cell_rad;
+        let cell_rad = spring_spacing(self.cell_rad) * self.cell_rad;
         let own = |p: Vec3| {
             (p - center).length() < 1.6 * cell_rad && mesh.nearest_cell_from(p, cell) == cell && tree.owner(p) == Some(spring)
         };
@@ -1524,7 +1632,7 @@ impl RiverNetwork {
             climb_m: &|_, _, _| FAR_M,
             turns: &turns,
             downhill: Some(self.radius_m),
-            reach: RILL_REACH, spacing: 0.10,
+            reach: RILL_REACH, spacing: rill_spacing(self.cell_rad),
         });
         Rills { tree: grown, rugged: self.rugged[cell], wet: self.wetness(cell) * self.soaked[cell] }
     }
@@ -1637,10 +1745,11 @@ impl RiverNetwork {
         nyquist: f32,
     ) -> RiverSample {
         let fine = [f64::from(dir.x), f64::from(dir.y), f64::from(dir.z)];
-        self.sample_fine(mesh, meander, dir, fine, nearest, pixel_rad, nyquist, None)
+        self.sample_fine(mesh, meander, dir, fine, nearest, pixel_rad, nyquist, None, self.coast.touch(dir).lift_m)
     }
 
-    /// As `sample`, for `fine`, which is `dir` in double precision, with the rills of `rills`.
+    /// As `sample`, for `fine`, which is `dir` in double precision, with the rills of `rills`. `lift_m` is the height that
+    /// the ground there owes to the brush.
     #[allow(clippy::too_many_arguments)]
     pub fn sample_fine(
         &self,
@@ -1652,15 +1761,17 @@ impl RiverNetwork {
         pixel_rad: f32,
         nyquist: f32,
         rills: Option<RillSource>,
+        lift_m: f32,
     ) -> RiverSample {
         let max_bend = 0.17 * self.cell_rad;
-        let valley_cap = 0.28 * self.cell_rad;
+        let valley_cap = (0.28 * self.cell_rad.max(BROAD_RAD)).min(0.45 * self.cell_rad);
+        let valley_reach = valley_reach(self.cell_rad);
         // The widest line of the hydrology map is ~6 pixels across.
         let reach_out = valley_cap.max(3.5 * pixel_rad) + max_bend;
         let has_land = |i: usize| self.ground_m[i] > 0.0;
-        let brooks = pixel_rad < BROOK_PIXEL
+        let brooks = pixel_rad < brook_pixel(self.cell_rad)
             && (has_land(nearest) || mesh.neighbors_of(nearest).iter().any(|&nb| has_land(nb as usize)));
-        if !brooks && !self.any_within(mesh, dir, nearest, reach_out) && !self.near_delta(mesh, nearest) {
+        if !brooks && !self.any_within(mesh, dir, nearest, reach_out, pixel_rad) && !self.near_delta(mesh, nearest) {
             return RiverSample::default();
         }
 
@@ -1691,6 +1802,9 @@ impl RiverNetwork {
         // Weights of the rivers that bring water here, share of it in a river & in the sea, and how much of it is theirs
         // rather than that of brooks
         let mut mouth = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        // From afar, the lines of the hydrology map leave the smallest rivers out: there would be one everywhere.
+        let from_afar = self.from_afar(pixel_rad);
+        let passed = if from_afar { (pixel_rad / (0.65 * self.cell_rad)).log2().max(0.0) } else { 0.0 };
         let mut sides = [Side::default(); 64];
         let mut seen_sides = 0;
         // The same for all rivers around
@@ -1715,7 +1829,7 @@ impl RiverNetwork {
             // Past the mouth there is only its water: the shore in front belongs to no valley. A wide river that meets
             // the coast at an angle still goes on along one of its banks.
             let ashore = 1.0 - smoothstep(0.68, 0.80, s.salt);
-            if away < VALLEY_REACH && seen_sides < sides.len() && ashore > 0.5 {
+            if away < valley_reach && seen_sides < sides.len() && ashore > 0.5 {
                 let high = lerp(high_rise, TROUGH_RISE, s.glacial);
                 let run = away * self.radius_m;
                 sides[seen_sides] = Side {
@@ -1725,8 +1839,9 @@ impl RiverNetwork {
                     grip: 1.0 - slack,
                     // On plains, brooks follow the ground instead of holding it up.
                     lift: lerp(1.0, smoothstep(0.0035, 0.0085, s.flow), plains),
-                    floor_m: s.bed_m + low_rise * run - sag(away, self.radius_m, low_rise),
-                    ceil_m: s.bed_m + high * run + 2.0 + beyond(away, self.radius_m),
+                    floor_m: s.bed_m + low_rise * run - sag(away, valley_reach, self.radius_m, low_rise) + lift_m - s.lift_m,
+                    ceil_m: s.bed_m + high * run + 2.0 + beyond(away, valley_reach, self.radius_m) + lift_m - s.lift_m,
+                    over_m: lift_m - s.lift_m,
                 };
                 seen_sides += 1;
             }
@@ -1839,8 +1954,9 @@ impl RiverNetwork {
             let bank = drawn + (0.8 * half_width).max(1.5 * pixel_rad);
             out.channel = out.channel.max(bedded * (1.0 - smoothstep(drawn + 0.8 * pixel_rad, bank + 0.8 * pixel_rad, channel.away)));
 
-            let line = (0.35 + 0.45 * (s.order - CELL_ORDER).max(0.0)) * pixel_rad;
-            let line = ((line - channel.away) / pixel_rad + 0.5).clamp(0.0, 1.0) * presence * visible.max((s.order > CELL_ORDER) as u8 as f32);
+            let above = s.order - CELL_ORDER - passed;
+            let line = (0.35 + 0.45 * above.max(0.0)) * pixel_rad;
+            let line = ((line - channel.away) / pixel_rad + 0.5).clamp(0.0, 1.0) * presence * visible.max((above > 0.0) as u8 as f32);
             if line > 0.0 {
                 out.line = out.line.max(line);
                 out.order = out.order.max(s.order);
@@ -1898,8 +2014,12 @@ impl RiverNetwork {
             out.tidal += s.salt.max(0.5 * (1.0 - s.inland)) * weight;
             weight_sum += weight;
         };
-        for &cell in std::iter::once(&(center as u32)).chain(mesh.neighbors_of(center)) {
-            for k in self.offsets[cell as usize] as usize..self.offsets[cell as usize + 1] as usize {
+        let ring = mesh.neighbors_of(center);
+        for n in 0..if from_afar { 1 } else { 1 + ring.len() } {
+            let cell = if n == 0 { center } else { ring[n - 1] as usize };
+            let (offsets, listed) = if from_afar { (&self.far_offsets, true) } else { (&self.offsets, false) };
+            for k in offsets[cell] as usize..offsets[cell + 1] as usize {
+                let k = if listed { self.far[k] as usize } else { k };
                 // Nothing below acts further than this: shores, fjords (up to 0.65 * 2.5 times the
                 // widest valley), water, lines of the hydrology map.
                 let reach = &self.bounds[k];
@@ -1938,6 +2058,7 @@ impl RiverNetwork {
                         pool: 0.0,
                         salt: 0.0,
                         loose: lerp(a.loose, b.loose, frac),
+                        lift_m: lerp(a.lift_m, b.lift_m, frac),
                     }), brooks_flow);
                 }
             }
@@ -1949,19 +2070,19 @@ impl RiverNetwork {
         let sides = &sides[..seen_sides];
         let nearest_m = sides.iter().map(|s| s.away).fold(f32::MAX, f32::min);
         if brooks {
-            out.afar = (nearest_m / VALLEY_REACH).min(1.0);
+            out.afar = (nearest_m / valley_reach).min(1.0);
         }
         if !sides.is_empty() {
             let lowest = |f: fn(&Side) -> f32| {
                 sides.iter().map(|s| f(s) + 0.4 * (s.away - nearest_m) * self.radius_m).fold(FAR_M, f32::min)
             };
-            let (grip, lift) = shared(sides, VALLEY_REACH);
+            let (grip, lift) = shared(sides, valley_reach);
             out.walls = Walls {
                 // Far from any river, nothing holds mountains up any more.
                 floor_m: lowest(|s| s.floor_m),
                 ceil_m: lowest(|s| s.ceil_m),
-                grip: grip * (1.0 - plains * smoothstep(0.08 * VALLEY_REACH, 0.40 * VALLEY_REACH, nearest_m)),
-                lift: lift * (1.0 - plains * smoothstep(0.0, 0.06 * VALLEY_REACH, nearest_m)),
+                grip: grip * (1.0 - plains * smoothstep(0.08 * valley_reach, 0.40 * valley_reach, nearest_m)),
+                lift: lift * (1.0 - plains * smoothstep(0.0, 0.06 * valley_reach, nearest_m)),
             };
             // Ravines & spurs: no hillside is a plane. The lower limit stays even, or it would dam rills.
             let run = (nearest_m * self.radius_m).min(SPURS_M);
@@ -1991,7 +2112,7 @@ impl RiverNetwork {
                 out.salt = (1.0 - mouth.1 / mouth.0).clamp(0.0, 1.0);
             }
         }
-        let edge = |p: Vec3| ragged_edge(meander, p, self.cell_rad, nyquist);
+        let edge = |p: Vec3| ragged_edge(meander, p, self.cell_rad.max(BROAD_RAD), nyquist);
         let mut seen = |cell: usize| {
             for &k in &self.delta_of[cell] {
                 let (built, plain) = self.deltas[k as usize].cover(dir, edge);
@@ -2035,6 +2156,7 @@ impl RiverNetwork {
                         lift: 1.0,
                         floor_m: bed_m + lerp(0.004, 0.05, rills.rugged) * run,
                         ceil_m: bed_m + 0.4 + lerp(RAVINE_RISE.0, RAVINE_RISE.1, rills.rugged) * run + slack(0.25),
+                        over_m: 0.0,
                     };
                     count += 1;
                     nearest = nearest.min(away);
@@ -2080,14 +2202,52 @@ impl RiverNetwork {
         }
     }
 
-    fn any_within(&self, mesh: &SphereMesh, p: Vec3, cell: usize, radius: f32) -> bool {
+    /// Whether pixels are so wide that a river may lie beyond the cells next door.
+    #[inline]
+    fn from_afar(&self, pixel_rad: f32) -> bool {
+        !self.far_offsets.is_empty() && pixel_rad > 0.75 * self.cell_rad
+    }
+
+    fn any_within(&self, mesh: &SphereMesh, p: Vec3, cell: usize, radius: f32, pixel_rad: f32) -> bool {
         let at = [p.x, p.y, p.z].map(f64::from);
-        let near = |i: usize| {
-            (self.offsets[i] as usize..self.offsets[i + 1] as usize)
-                .any(|k| self.bounds[k].may_reach(p, radius) && self.lines[k].closest(&at).0.sqrt() < radius)
-        };
+        let within = |k: usize| self.bounds[k].may_reach(p, radius) && self.lines[k].closest(&at).0.sqrt() < radius;
+        if self.from_afar(pixel_rad) {
+            return self.far[self.far_offsets[cell] as usize..self.far_offsets[cell + 1] as usize].iter().any(|&k| within(k as usize));
+        }
+        let near = |i: usize| (self.offsets[i] as usize..self.offsets[i + 1] as usize).any(within);
         near(cell) || mesh.neighbors_of(cell).iter().any(|&nb| near(nb as usize))
     }
+}
+
+/// Lists the rivers that matter around each cell of a fine mesh when pixels are wider than cells: the further, the
+/// larger they are.
+fn main_rivers(mesh: &SphereMesh, offsets: &[u32], reaches: &[Reach]) -> (Vec<u32>, Vec<u32>) {
+    let mut pairs: Vec<(u32, u32)> = (0..mesh.cell_count())
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let mut out = Vec::new();
+            let mut around = Vec::new();
+            for k in offsets[i]..offsets[i + 1] {
+                let order = reaches[k as usize].bounds.order - CELL_ORDER + fine_orders(mesh.avg_edge_rad);
+                let rings = match order as u32 { 0..=2 => continue, 3 => 2, 4 => 3, 5 => 4, 6 => 5, _ => 7 };
+                if around.len() <= rings {
+                    around.resize(rings + 1, Vec::new());
+                }
+                if around[rings].is_empty() {
+                    around[rings] = near_cells(mesh, i, rings);
+                }
+                out.extend(around[rings].iter().map(|&c| (c as u32, k)));
+            }
+            out
+        })
+        .collect();
+    pairs.par_sort_unstable();
+    let mut starts = vec![0u32; mesh.cell_count() + 1];
+    pairs.iter().for_each(|p| starts[p.0 as usize + 1] += 1);
+    for i in 1..starts.len() {
+        starts[i] += starts[i - 1];
+    }
+    (starts, pairs.into_iter().map(|p| p.1).collect())
 }
 
 /// Noise that gives the front of deltas its bays & points.
@@ -2475,7 +2635,7 @@ impl Reach {
 
     /// Water of a river from its mouth out to a point of the sea, or closer if it is small.
     fn plume(from: Station, to: Vec3, cell_rad: f32) -> Self {
-        let far = (2.0 * HALF_WIDTH * from.flow * (1.0 + FLARE * from.flare) * PLUME_WIDTHS).clamp(PLUME.0 * cell_rad, PLUME.1 * cell_rad);
+        let far = (2.0 * HALF_WIDTH * from.flow * (1.0 + FLARE * from.flare) * PLUME_WIDTHS).clamp(PLUME.0 * cell_rad, PLUME.1 * cell_rad.max(BROAD_RAD));
         let way = to - from.pos;
         let to = from.pos + way * (far / way.length().max(1e-9)).min(1.0);
         let mut out = Self::straight(Station { salt: 0.5, ..from }, to);
@@ -2593,6 +2753,7 @@ impl Station {
             pool: lerp(a.pool, b.pool, t),
             salt: lerp(a.salt, b.salt, t),
             loose: lerp(a.loose, b.loose, t),
+            lift_m: lerp(a.lift_m, b.lift_m, t),
         }
     }
 }
@@ -2944,6 +3105,26 @@ mod tests {
             }
         }
         assert!(flooded > 20, "Too few fjords: {flooded}");
+    }
+
+    /// Lower than the river where they leave it, the arms of a delta would dig a hole in its bed.
+    #[test]
+    fn arms_of_deltas_part_at_the_level_of_their_river() {
+        let w = world();
+        let (mut arms, mut high) = (0, 0);
+        let all = &w.rivers.reaches;
+        for from in all.iter().map(|r| r.stations[0]).filter(|s| s.inland == 0.0 && s.bed_m > 0.0) {
+            let spot = Spot::new([from.pos.x, from.pos.y, from.pos.z].map(f64::from), Vec3::ZERO);
+            for river in all.iter().filter(|r| r.stations[0].inland > 0.0 && r.bounds.may_reach(from.pos, 0.0)) {
+                let (away, _, s) = river.closest(&spot);
+                if away < 1.0e-6 {
+                    arms += 1;
+                    high += (s.bed_m > 5.0) as u32;
+                    assert!((s.bed_m - from.bed_m).abs() < 1.0, "An arm starts at {} m, its river is at {} m", from.bed_m, s.bed_m);
+                }
+            }
+        }
+        assert!(arms > 50 && high > 10, "Only {arms} arms, {high} of them above 5 m");
     }
 
     /// Rivers end where they first meet the sea of the maps: none comes out of it again, and what they

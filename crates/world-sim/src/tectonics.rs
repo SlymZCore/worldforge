@@ -20,6 +20,9 @@ const HOLLOWS_M: (f32, f32) = (650.0, 1000.0);
 const INLAND_RISE_M: f32 = 330.0;
 /// Thickness of sediment that levels the hollows of continents (m).
 const SEDIMENT_M: f32 = 120.0;
+/// A cell spans tens of km: on Earth, even Tibet averages 5000 m on such an area. Above the first of these (m),
+/// only this share of the height is left.
+pub const HEIGHTS: (f32, f32) = (3000.0, 0.40);
 /// Duration of one geological simulation step in Millions of Years (Ma).
 pub const STEP_MYR: f32 = 10.0;
 /// Angular drift conversion: typical Earth plate (~3.2 cm/yr) ≈ 0.005 rad/Ma.
@@ -71,7 +74,7 @@ impl TectonicSim {
     /// Initializes the primordial planet at `t = 0 Ma`.
     pub fn new(mesh: &SphereMesh, seed: WorldSeed, params: &WorldParams) -> Self {
         let n = mesh.cell_count();
-        let drawing = params.sketch.as_ref().map(|s| Drawing::read(mesh, seed, s));
+        let drawing = params.sketch.as_ref().map(|s| Drawing::read(mesh, seed, s, params.mesh.subdivision > 7));
         let drawn_plates = drawing.as_ref().map(|d| d.plates(mesh, seed, params.tectonics.plate_count));
         let plate_count = drawn_plates.as_ref().map_or(params.tectonics.plate_count.max(4), |&(_, count)| count);
         let mut rng = seed.stage("plates_2");
@@ -212,8 +215,12 @@ impl TectonicSim {
             sim.advance_step(mesh, seed, params);
         }
         if let Some(d) = &drawing {
-            // Around the chains that were drawn, they replace what the plates have raised & older mountains.
+            // Around the chains & arcs that were drawn, they replace what the plates have raised & older mountains.
             for i in 0..n {
+                // New land only rises from the ocean floor.
+                if d.crust[i] || d.axis_km[i] < 800.0 {
+                    sim.shore_km[i] = d.shore_km[i];
+                }
                 let free = smoothstep(400.0, 800.0, d.axis_km[i]);
                 sim.orogeny_lift_m[i] = sim.orogeny_lift_m[i] * free + DRAWN_CHAIN_M * d.chain[i];
                 let thick = sim.crust_thickness_km[i];
@@ -339,11 +346,12 @@ impl TectonicSim {
                     if !sub {
                         // Volcanic island arc (1800–3800 m peaks rising from seafloor)
                         let peak_d = (max_f * 0.24).max(1.0);
-                        let width = (max_f * 0.20).max(0.9);
+                        // Their islands are 30 to 100 km wide, and 36,000 km2 at most on Earth (New Britain).
+                        let width = (max_f * 0.09).max(0.6);
                         let arc = (-((df - peak_d) / width).powi(2)).exp();
                         // Arcs are strings of islands: many of their volcanoes never reach the surface.
-                        let island = fold_noise.fbm(p + Vec3::new(9.3, 2.6, 7.1), 2, 11.0, 2.0, 0.5);
-                        let max_orog = 2500.0 + 2300.0 * smoothstep(-0.10, 0.35, island);
+                        let island = fold_noise.fbm(p + Vec3::new(9.3, 2.6, 7.1), 3, 24.0, 2.0, 0.6);
+                        let max_orog = 1900.0 + 2900.0 * smoothstep(-0.10, 0.35, island);
                         let headroom = (1.0 - self.orogeny_lift_m[u] / max_orog).clamp(0.0, 1.0);
                         let dlift = mag * 1850.0 * arc * fold_mod * headroom;
                         self.orogeny_lift_m[u] = (self.orogeny_lift_m[u] + dlift).min(max_orog);
@@ -720,7 +728,7 @@ impl TectonicSim {
                         let prof = (-(df / (max_f * 0.20).max(1.0)).powi(2)).exp();
                         trench_depth_m[u] = trench_depth_m[u].min(-mag * 4600.0 * prof);
                     } else if self.step_index == 0 {
-                        let arc = (-((df - max_f * 0.22) / (max_f * 0.22).max(1.0)).powi(2)).exp();
+                        let arc = (-((df - max_f * 0.22) / (max_f * 0.10).max(0.8)).powi(2)).exp();
                         instant_orog[u] = instant_orog[u].max(mag * 1800.0 * arc);
                     }
                 }
@@ -972,10 +980,11 @@ pub fn run_elevation_phase1(
         }
     }
     if !tec.shore_km.is_empty() {
-        drawing::hold_coast(mesh, &detail_noise, &tec.shore_km, &tec.hotspot_lift_m, &mut elev);
+        drawing::hold_coast(mesh, &detail_noise, &tec.shore_km, &[], &tec.hotspot_lift_m, &mut elev);
     }
     pools::close_gulfs(mesh, params, &mut elev);
-    for &e in &elev {
+    for e in &mut elev {
+        *e -= (*e - HEIGHTS.0).max(0.0) * (1.0 - HEIGHTS.1);
         max_land = e.max(max_land);
     }
     for i in 0..n {

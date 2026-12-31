@@ -13,7 +13,7 @@ pub enum Zone {
     Sea = b'w',
     Land = b'l',
     Mountains = b'm',
-    /// Islands of all sizes, scattered in a shallow sea.
+    /// Arcs of volcanic islands facing the ocean, larger ones behind, and crowds of islets.
     Islands = b'a',
     Trench = b't',
 }
@@ -51,7 +51,8 @@ pub fn column(lon: f32) -> f32 {
 }
 
 impl Sketch {
-    const MAX_WIDTH: usize = 2048;
+    /// Width of the drawings of `static/sketch.js`. Older ones are 1024 wide.
+    const MAX_WIDTH: usize = 4096;
 
     /// Draws a sketch by asking the zone in each direction.
     pub fn draw(width: usize, height: usize, freedom: f32, zone: impl Fn(Vec3) -> Zone) -> Self {
@@ -149,8 +150,20 @@ mod tests {
     }
 
     #[test]
+    fn drawings_of_the_page_are_read_at_any_of_its_sizes() {
+        for width in [1024, 4096] {
+            let sea = width * width / 2 - 34;
+            let json = serde_json::json!({ "width": width, "height": width / 2, "freedom": 0.2, "runs": format!("w{sea}l34") }).to_string();
+            let sketch: Sketch = serde_json::from_str(&json).unwrap();
+            // The runs of the server are those of the page: it knows a world it has drawn by their text.
+            assert_eq!(serde_json::to_value(&sketch).unwrap()["runs"], format!("w{sea}l34"));
+            assert!(!sketch.is_blank());
+        }
+    }
+
+    #[test]
     fn damaged_sketches_are_refused() {
-        for (width, height, runs) in [(4, 2, "w7"), (4, 2, "w9"), (4, 2, "z8"), (4, 2, "w"), (4, 2, "w8é"), (4, 3, "w12"), (4, 2, "w99999999999999999999"), (0, 0, ""), (1 << 20, 1 << 19, "w1")] {
+        for (width, height, runs) in [(4, 2, "w7"), (4, 2, "w9"), (4, 2, "z8"), (4, 2, "w"), (4, 2, "w8é"), (4, 3, "w12"), (4, 2, "w99999999999999999999"), (0, 0, ""), (8192, 4096, "w33554432"), (1 << 20, 1 << 19, "w1")] {
             let json = serde_json::json!({ "width": width, "height": height, "freedom": 0.2, "runs": runs }).to_string();
             assert!(serde_json::from_str::<Sketch>(&json).is_err(), "{json}");
         }

@@ -4,10 +4,11 @@
 //! [`uplift`] shapes the ground before erosion runs (see [`crate::terrain`]);
 //! [`sculpt`] adds the forms that erosion at the scale of a pixel could not leave standing.
 
-use std::f32::consts::TAU;
-use world_core::math::{lerp, smoothstep, Vec3};
+use world_core::hand::by_hand;
+use world_core::math::{smoothstep, Vec3};
 use world_core::noise::Noise3D;
 use world_core::{Suite, SUITES};
+use world_sim::ranges::{raised_m, Lie};
 
 /// What the simulation says of the ground at one point.
 #[derive(Clone, Copy)]
@@ -33,26 +34,21 @@ pub struct Site {
     pub free: f32,
 }
 
-/// Relief raised by plate collisions before erosion, in meters around the regional altitude.
-pub fn uplift(noise: &Noise3D, dir: Vec3, site: &Site, nyquist: f32) -> f32 {
+/// Relief raised by plate collisions before erosion, in meters around the regional altitude, without the waves up to
+/// `held` that the cells of the simulation hold already.
+pub fn uplift(noise: &Noise3D, dir: Vec3, site: &Site, nyquist: f32, held: f32) -> f32 {
     if site.free <= 0.0 {
         return 0.0;
     }
-    let p = dir + site.warp * 0.012;
-    let swell = noise.fbm_band(p + Vec3::new(2.6, 5.3, 8.8), 4, 105.0, 2.1, 0.52, nyquist);
-    let hills = swell * 420.0 * smoothstep(20.0, 1100.0, site.elev_m) * site.rolling;
-    let mut raised = 0.0;
-    if site.alpine > 0.0 {
-        let massif = noise.ridged_band(p, 4, 46.0, 2.15, 0.55, nyquist);
-        // Layers of rock crumpled into parallel ranges in front of the collision.
-        // They break, shift and die out along the way.
-        let fold = (TAU * (site.belt_km / 31.0 + 2.6 * site.jitter + 1.1 * swell)).cos();
-        let folded = site.young * smoothstep(-0.10, 0.30, site.jitter + 0.8 * swell);
-        let shape = (massif - 0.42) * 2.6 + swell + 0.32 * folded * fold;
-        raised = shape * (0.52 * site.elev_m + 350.0);
-    }
-    let lift = lerp(hills, raised, site.alpine);
-    lift.max(-0.68 * site.elev_m) * site.free
+    let lie = Lie { elev_m: site.elev_m, alpine: site.alpine, young: site.young, belt_km: site.belt_km, jitter: site.jitter, rolling: site.rolling, warp: site.warp };
+    let raised = raised_m(noise, dir, &lie, nyquist);
+    (if held > 0.0 { raised - raised_m(noise, dir, &lie, held) } else { raised }) * site.free
+}
+
+/// How high crests stand above the rivers on both sides (m), at most, on cells of 10 km: each has a river of its own, as
+/// high as its ground, so that nothing else tells crests from valleys.
+pub fn crests(site: &Site) -> f32 {
+    site.alpine * site.free * (0.36 * site.elev_m.min(2200.0) + 245.0) * (1.0 - 0.6 * smoothstep(4500.0, 6500.0, site.elev_m))
 }
 
 /// Shares of the rocks that weather in a way of their own, in `[0, 1]`.
@@ -128,9 +124,11 @@ fn prevailing_wind(dir: Vec3) -> Vec3 {
 }
 
 /// Karst towers of the humid tropics, mesas of layered deserts & dunes heaped by the wind.
-/// `elev_m` is the eroded altitude, `slope` its steepness; `fine_dir` is `dir`, more precisely.
+/// `elev_m` is the eroded altitude, `slope` its steepness; `fine_dir` is `dir`, more precisely. `sanded` is the sand that
+/// the brush brought or took away, from -1 to 1.
 #[inline]
-pub fn sculpt(noise: &Noise3D, dir: Vec3, fine_dir: [f64; 3], site: &Site, elev_m: f32, slope: f32, temp_c: f32, moisture: f32, nyquist: f32) -> Sculpted {
+#[allow(clippy::too_many_arguments)]
+pub fn sculpt(noise: &Noise3D, dir: Vec3, fine_dir: [f64; 3], site: &Site, elev_m: f32, slope: f32, temp_c: f32, moisture: f32, nyquist: f32, sanded: f32) -> Sculpted {
     let mut out = Sculpted::default();
     if site.free <= 0.0 {
         return out;
@@ -178,28 +176,29 @@ pub fn sculpt(noise: &Noise3D, dir: Vec3, fine_dir: [f64; 3], site: &Site, elev_
             out.mesa = mesa;
             out.lift_m += (step - h) * mesa;
         }
-        // Sand gathers in low flat basins; crests stand across the wind, steeper on the lee side.
-        let sand = arid
-            * smoothstep(0.02, 0.12, -site.province)
-            * lowland
-            * (1.0 - smoothstep(500.0, 1100.0, elev_m))
-            * (1.0 - smoothstep(0.10, 0.30, slope))
-            * smoothstep(5.0, 40.0, elev_m)
-            * site.free;
-        if sand > 0.0 {
-            let wind = prevailing_wind(dir);
-            out.dune = sand;
-            for (freq, height) in [(2600.0, 85.0), (11_000.0, 22.0), (60_000.0, 3.5)] {
-                let seen = band_fade(freq, nyquist * 0.45);
-                if seen > 0.0 {
-                    // The lattice of the wave repeats every 256 cells, 1 / (0.7 freq) wide: positions
-                    // are brought back near the origin, where single precision is fine enough.
-                    let cells = f64::from(freq) * 0.7;
-                    let [x, y, z] = fine_dir.map(|c| ((c * cells).rem_euclid(256.0) / cells) as f32);
-                    let (c, s, strength) = noise.directional_wave(Vec3::new(x, y, z), wind, freq);
-                    let crest = 0.5 + 0.5 * (c + 0.45 * s * c);
-                    out.lift_m += sand * seen * strength * height * crest * crest;
-                }
+    }
+    // Sand gathers in low flat basins; crests stand across the wind, steeper on the lee side.
+    let sand = arid
+        * smoothstep(0.02, 0.12, -site.province)
+        * lowland
+        * (1.0 - smoothstep(500.0, 1100.0, elev_m))
+        * (1.0 - smoothstep(0.10, 0.30, slope))
+        * smoothstep(5.0, 40.0, elev_m)
+        * site.free;
+    let sand = by_hand(sand, if sanded > 0.0 { sanded * site.free } else { sanded });
+    if sand > 0.0 {
+        let wind = prevailing_wind(dir);
+        out.dune = sand;
+        for (freq, height) in [(2600.0, 85.0), (11_000.0, 22.0), (60_000.0, 3.5)] {
+            let seen = band_fade(freq, nyquist * 0.45);
+            if seen > 0.0 {
+                // The lattice of the wave repeats every 256 cells, 1 / (0.7 freq) wide: positions
+                // are brought back near the origin, where single precision is fine enough.
+                let cells = f64::from(freq) * 0.7;
+                let [x, y, z] = fine_dir.map(|c| ((c * cells).rem_euclid(256.0) / cells) as f32);
+                let (c, s, strength) = noise.directional_wave(Vec3::new(x, y, z), wind, freq);
+                let crest = 0.5 + 0.5 * (c + 0.45 * s * c);
+                out.lift_m += sand * seen * strength * height * crest * crest;
             }
         }
     }

@@ -43,7 +43,9 @@
       <button id="btnReload" class="btn-secondary" title="Applique les modifications sans fermer la fenêtre">⟳ Recharger</button>
       <button id="btnSection" class="btn-secondary" title="Coupe du sous-sol au centre de la vue, de gauche à droite de l'écran">Coupe géologique</button>
       <button id="btnSketch" class="btn-primary" title="Dessiner les continents et les montagnes, puis générer le monde qui leur ressemble">Dessiner</button>
+      <button id="btnBrush" class="btn-primary" aria-expanded="false" aria-controls="brushPanel" title="Modifier le relief, les arbres et le sol de ce monde au pinceau">Sculpter</button>
       <button id="btnFlatMap" class="btn-primary">Carte à plat</button>
+      <button id="btnSaves" class="btn-primary" title="Garder ce monde et son croquis, ou revenir à un monde gardé">Sauvegardes</button>
     </div>
   </header>
 
@@ -78,7 +80,8 @@
             <option value="4">Niveau 4 — 2 562 cellules (ultra-rapide)</option>
             <option value="5">Niveau 5 — 10 242 cellules (rapide)</option>
             <option value="6">Niveau 6 — 40 962 cellules (standard)</option>
-            <option value="7" selected>Niveau 7 — 163 842 cellules (haute déf. — défaut)</option>
+            <option value="7">Niveau 7 — 163 842 cellules (60 km)</option>
+            <option value="8" selected>Niveau 8 — 5,9 millions de cellules (10 km — défaut)</option>
           </select>
         </div>
       </section>
@@ -253,6 +256,7 @@
     <!-- Center 3D Globe Viewport -->
     <section class="viewport">
       <canvas id="globeCanvas"></canvas>
+      <canvas id="brushCanvas" class="hidden"></canvas>
       <div class="lod-hud" id="lodHud">
         <span id="lodAlt">Altitude : —</span>
         <span class="sep">•</span>
@@ -263,6 +267,8 @@
         <span id="lodTilt">Inclinaison : 0°</span>
         <span class="sep">•</span>
         <span id="lodTiles">Tuiles : 0</span>
+        <span class="sep">•</span>
+        <span id="globeScale" class="map-scale" title="Échelle au centre de la vue"><i></i><b></b></span>
       </div>
       <div class="plates-legend hidden" data-legend="plates">
         <div class="legend-title">Légende Tectonique</div>
@@ -340,6 +346,69 @@
           <span><i style="background:rgb(255,240,186)"></i>Noyau interne solide</span>
         </div>
       </div>
+      <section id="brushPanel" class="brush-panel hidden" aria-labelledby="brushTitle">
+        <div class="brush-head">
+          <h2 id="brushTitle" class="legend-title">Sculpter</h2>
+          <button id="btnCloseBrush" class="btn-icon" aria-label="Fermer" title="Fermer (Échap)">✕</button>
+        </div>
+        <div class="brush-tools" role="group" aria-label="Relief">
+          <button class="swatch" data-brush="raise" title="Soulève le sol ; en mer, fait naître des terres"><i></i>Élever</button>
+          <button class="swatch" data-brush="lower" title="Creuse le sol ; sous le niveau de la mer, elle l'envahit"><i></i>Abaisser</button>
+          <button class="swatch" data-brush="smooth" title="Adoucit les pentes et efface les détails"><i></i>Lisser</button>
+          <button class="swatch" data-brush="rough" title="Rend le sol plus bosselé et plus découpé"><i></i>Accidenter</button>
+        </div>
+        <div class="brush-tools" role="group" aria-label="Éléments">
+          <button class="swatch" data-brush="trees" title="Forêts, même là où le climat n'en laisserait pas pousser"><i></i>Arbres</button>
+          <button class="swatch" data-brush="grass"><i></i>Herbe</button>
+          <button class="swatch" data-brush="rocks" title="Roche nue et blocs"><i></i>Rochers</button>
+          <button class="swatch" data-brush="snow"><i></i>Neige</button>
+          <button class="swatch" data-brush="sand" title="Sable et dunes"><i></i>Sable</button>
+          <button class="swatch" data-brush="lake" title="Un lac plat, même en plein désert ; en supprimer un vide aussi les lacs naturels"><i></i>Lac</button>
+          <button class="swatch" data-brush="biome" title="Change le climat de l'endroit : plantes, sols et couleurs suivent ; Supprimer rend le biome naturel"><i></i>Biome</button>
+        </div>
+        <div class="sketch-slider hidden">
+          <label for="brushBiome">Biome</label>
+          <select id="brushBiome" class="hud-select">
+              <option value="SubtropicalDesert">Désert chaud</option>
+              <option value="ColdDesert">Désert froid</option>
+              <option value="XericShrubland">Brousse semi-aride</option>
+              <option value="Savanna">Savane</option>
+              <option value="TropicalSeasonalForest">Forêt tropicale sèche</option>
+              <option value="TropicalRainforest">Forêt tropicale humide</option>
+              <option value="Mediterranean">Maquis méditerranéen</option>
+              <option value="TemperateGrassland">Steppe / Prairie</option>
+              <option value="TemperateForest">Forêt tempérée</option>
+              <option value="BorealForest">Taïga</option>
+              <option value="Tundra">Toundra</option>
+              <option value="PolarIce">Calotte glaciaire</option>
+          </select>
+        </div>
+        <div class="brush-tools" role="group" aria-label="Ajouter ou supprimer l'élément choisi">
+          <button class="swatch" data-adding="1">Ajouter</button>
+          <button class="swatch" data-adding="0">Supprimer</button>
+        </div>
+        <div class="sketch-slider" title="Rayon du pinceau sur la planète ; la molette le change aussi">
+          <label for="brushSize">Taille</label>
+          <input id="brushSize" type="range" min="0" max="1" step="0.001" />
+          <span class="val" id="brushSizeVal"></span>
+        </div>
+        <div class="sketch-slider" title="Part du pinceau qui agit pleinement : à 0 % il s'estompe dès le centre, à 100 % son bord est net">
+          <label for="brushHardness">Dureté</label>
+          <input id="brushHardness" type="range" min="0" max="1" step="0.01" />
+          <span class="val" id="brushHardnessVal"></span>
+        </div>
+        <div class="sketch-slider" title="Effet de chaque coup de pinceau ; repasser au même endroit en ajoute un autre">
+          <label for="brushAmount">Force</label>
+          <input id="brushAmount" type="range" min="0" max="1" step="0.001" />
+          <span class="val" id="brushAmountVal"></span>
+        </div>
+        <div class="brush-tools">
+          <button id="btnBrushUndo" class="swatch" title="Annuler (Ctrl+Z)" aria-label="Annuler">↶</button>
+          <button id="btnBrushRedo" class="swatch" title="Rétablir (Ctrl+Y)" aria-label="Rétablir">↷</button>
+          <button id="btnBrushClear" class="swatch" title="Rend à ce monde le relief et les plantes qu'il avait avant toute retouche">Tout effacer</button>
+        </div>
+        <p class="hud-hint">Clic gauche : peindre<br />Molette : taille • Ctrl + molette : zoom<br />Flèches, clic molette ou Espace + glisser : déplacer<br />Clic droit : incliner • Échap : fermer</p>
+      </section>
       <div class="hud-stack">
       <div class="timeline-bar" id="lightBar">
         <label class="timeline-label" for="sunSlider">Soleil</label>
@@ -374,11 +443,13 @@
         <button id="btnWater" class="hud-btn active" title="Masquer l'eau pour explorer les fonds marins">Eau</button>
         <button id="btnPlants" class="hud-btn active" title="Arbres, herbes et rochers, visibles près du sol">Végétation</button>
         <button id="btnCutaway" class="hud-btn" title="Retire un quart de la planète pour montrer la croûte, le manteau et le noyau">Écorché</button>
+        <button id="btnRuler" class="hud-btn" aria-pressed="false" title="Mesurer une distance : deux clics, ou un glisser. Clic molette ou flèches pour se déplacer">Règle</button>
         <button id="btnWireframe" class="hud-btn">Maillage LoD</button>
         <button id="btnResetCam" class="hud-btn" title="Réinitialiser l'orientation de la caméra (touche R)">Reset Caméra</button>
       </div>
       </div>
       <div id="statusToast" class="toast hidden">Génération…</div>
+      <div id="refineNote" class="toast toast-low hidden">Affinage à 10 km…</div>
     </section>
 
     <!-- Right Telemetry & Inspector Panel -->
@@ -490,18 +561,19 @@
         <div class="sketch-group" role="group" aria-label="Couleurs">
           <button class="swatch" data-zone="l" title="Plaines et collines ; les côtes seront découpées en golfes et en caps"><i></i>Terre</button>
           <button class="swatch" data-zone="m" title="Une chaîne de montagnes, plus haute au milieu du trait"><i></i>Montagnes</button>
-          <button class="swatch" data-zone="a" title="Des îles de toutes tailles, dispersées dans une mer peu profonde"><i></i>Archipel</button>
+          <button class="swatch" data-zone="a" title="Un arc d'îles volcaniques face à l'océan, quelques îles plus larges derrière, et une foule de petites"><i></i>Archipel</button>
           <button class="swatch" data-zone="t" title="Une fosse au fond de l'océan, là où une plaque plonge sous une autre"><i></i>Fosse</button>
           <button class="swatch" data-zone="w" title="L'océan, couleur du papier : sert aussi de gomme"><i></i>Océan</button>
         </div>
         <div class="sketch-group" role="group" aria-label="Outils">
           <button class="swatch" data-tool="brush" title="Peindre en gardant le bouton de la souris appuyé">Pinceau</button>
           <button class="swatch" data-tool="lasso" title="Tracer le contour d'une forme : elle se remplit quand on relâche la souris">Contour rempli</button>
+          <button id="btnSketchRuler" class="swatch" aria-pressed="false" title="Mesurer une distance sur la planète : deux clics, ou un glisser">Règle</button>
         </div>
-        <div class="sketch-slider" title="Largeur du trait sur la planète, propre à chaque couleur">
+        <div class="sketch-slider" title="Largeur du trait sur la planète, pour toutes les couleurs ; la molette la change aussi">
           <label for="sketchSize">Taille</label>
-          <input id="sketchSize" type="range" min="100" max="3000" step="50" value="1500" />
-          <span class="val" id="sketchSizeVal">1 500 km</span>
+          <input id="sketchSize" type="range" min="0" max="1" step="0.001" value="0" />
+          <span class="val" id="sketchSizeVal"></span>
         </div>
         <div class="sketch-group">
           <button id="btnSketchUndo" class="swatch" title="Annuler (Ctrl+Z)" aria-label="Annuler">↶</button>
@@ -509,13 +581,35 @@
           <button id="btnSketchClear" class="swatch">Tout effacer</button>
           <button id="btnSketchWorld" class="swatch" title="Remplace le dessin par les continents et les montagnes du monde affiché">Partir du monde actuel</button>
         </div>
+        <div class="sketch-group">
+          <button id="btnSketchRef" class="swatch" title="Affiche une image par-dessus le papier pour en suivre les traits ; elle ne fait pas partie du dessin">Image de référence…</button>
+          <input id="sketchRefFile" type="file" accept="image/*" hidden />
+          <div id="sketchRefTools" class="sketch-group hidden">
+            <button class="swatch" data-tool="ref" title="Faire glisser l'image sur la carte ; choisir une couleur ou un autre outil pour dessiner à nouveau">Déplacer</button>
+            <div class="sketch-slider" title="Taille de l'image de référence">
+              <label for="sketchRefSize">Zoom</label>
+              <!-- In doublings: 0 is the size that fills the map -->
+              <input id="sketchRefSize" type="range" min="-4" max="3" step="0.02" value="0" />
+            </div>
+            <div class="sketch-slider" title="Opacité de l'image de référence ; tout à gauche, elle disparaît">
+              <label for="sketchRefOpacity">Opacité</label>
+              <input id="sketchRefOpacity" type="range" min="0" max="1" step="0.05" value="0.5" />
+            </div>
+            <button id="btnSketchTrace" class="swatch" title="Dessine tout seul les terres, les montagnes et les îles qu'il reconnaît sur l'image, là où elle est placée">Dessiner d'après l'image</button>
+          </div>
+        </div>
       </div>
       <div class="sketch-stage">
-        <canvas id="sketchCanvas" width="1024" height="512"></canvas>
+        <div id="sketchSheet">
+          <canvas id="sketchCanvas" width="4096" height="2048"></canvas>
+          <img id="sketchRef" class="hidden" alt="" />
+        </div>
         <canvas id="sketchOverlay" aria-label="Carte à dessiner"></canvas>
+        <span id="sketchScale" class="map-scale" title="Échelle d'est en ouest, au milieu de la carte affichée : une carte plate étire les régions proches des pôles"><i></i><b></b></span>
+        <button id="sketchZoom" class="swatch hidden" title="Revoir toute la carte"></button>
       </div>
       <div class="sketch-bar sketch-foot">
-        <p>Ton dessin est respecté, le reste (relief, fleuves, îles volcaniques) naît tout seul. Les bords gauche et droit se touchent. La carte étire les pôles : le pinceau s'y élargit pour garder sa taille sur le globe.</p>
+        <p>Ton dessin est respecté, le reste (relief, fleuves, îles volcaniques) naît tout seul. Les bords gauche et droit se touchent. La carte étire les pôles : le pinceau s'y élargit pour garder sa taille sur le globe.<br />Molette : taille du pinceau. Ctrl + molette : zoom. Une fois zoomé, flèches du clavier, clic molette + glisser ou Espace + glisser : déplacer la carte.</p>
         <div class="sketch-slider" title="À gauche, les côtes suivent le trait ; à droite, elles s'en écartent et d'autres reliefs apparaissent">
           <label for="sketchFreedom">Fidélité au dessin</label>
           <small>suit mon dessin</small>
@@ -524,6 +618,26 @@
         </div>
         <button id="btnSketchGenerate" class="btn-primary">Générer ce monde</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Worlds kept -->
+  <div id="savesModal" class="modal hidden">
+    <div class="modal-backdrop" id="savesBackdrop"></div>
+    <div class="modal-dialog saves-dialog" role="dialog" aria-modal="true" aria-labelledby="savesTitle" tabindex="-1">
+      <div class="modal-header">
+        <h2 id="savesTitle">Sauvegardes</h2>
+        <button id="btnCloseSaves" class="btn-icon" aria-label="Fermer">✕</button>
+      </div>
+      <form id="saveForm" class="modal-controls">
+        <div class="field-inline">
+          <label for="saveName">Nom du monde affiché</label>
+          <input id="saveName" type="text" maxlength="80" required autocomplete="off" />
+        </div>
+        <button class="btn-primary">Sauvegarder ce monde</button>
+      </form>
+      <p id="noSaves" class="hidden">Aucun monde sauvegardé pour l'instant.</p>
+      <ul id="saveList"></ul>
     </div>
   </div>
 
@@ -580,5 +694,8 @@
   <script src="/air.js"></script>
   <script src="/clouds.js"></script>
   <script src="/sketch.js"></script>
+  <script src="/saves.js"></script>
+  <script src="/ruler.js"></script>
+  <script src="/brush.js"></script>
 </body>
 </html>

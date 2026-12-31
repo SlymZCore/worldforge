@@ -11,10 +11,13 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use crate::ponds::Ponds;
 use crate::pools::Pools;
+use crate::refine::{held_freq, regional_drops, BROAD_RAD};
+use rayon::prelude::*;
 use world_core::math::{lerp, smoothstep, Vec3};
 use world_core::noise::Noise3D;
-use world_core::{SphereMesh, WorldParams, WorldSeed};
+use world_core::{Hand, SphereMesh, Touch, WorldParams, WorldSeed};
 
 /// How much a region rolls, in `[0, 1]`: wide expanses without any slope at the scale of the
 /// simulation stay flat in detail too. `drop_m` is the largest drop to a neighboring cell.
@@ -63,7 +66,7 @@ pub fn crag(coves: &Noise3D, at: [f64; 3], jut: f32) -> f32 {
 /// Usual slope of the ground where it meets the sea (m per radian): that of the region, of its gulfs & coves.
 #[inline]
 pub fn shore_slope(base_m: f32, elev_m: f32, drop_m: f32, rough: f32, cell_rad: f32) -> f32 {
-    (drop_m / cell_rad).hypot(24.0 * gulf_m(base_m, drop_m, rough)).hypot(75.0 * cove_m(elev_m, base_m, drop_m, rough))
+    (drop_m / cell_rad.max(BROAD_RAD)).hypot(24.0 * gulf_m(base_m, drop_m, rough)).hypot(75.0 * cove_m(elev_m, base_m, drop_m, rough))
 }
 
 /// Height (m) that the bites of the shoreline add at the altitude `elev_m`. In proportion to the slope of the shore,
@@ -95,14 +98,43 @@ pub fn bites_m(coves: &Noise3D, at: [f64; 3], elev_m: f32, slope: f32, crag: f32
     sum
 }
 
+/// First octave, how much finer & lower the next ones are, and their number: noise of the gulfs, then of the coves.
+pub const GULFS: (u32, f32, f32, f32) = (6, 15.0, 2.12, 0.54);
+pub const COVES: (u32, f32, f32, f32) = (5, 88.0, 2.15, 0.53);
+
+/// Share of a wave of frequency `freq` that a relief which holds those up to `held` has (see `refine::held_freq`).
+#[inline]
+pub fn held_share(freq: f32, held: f32) -> f32 {
+    if held <= 0.0 { 0.0 } else { ((held - freq) / (0.5 * held)).clamp(0.0, 1.0) }
+}
+
+/// Sum of the octaves of a noise, each times its height & `share(frequency)`, `at(frequency)` being the noise itself.
+#[inline]
+pub fn octaves((count, first, finer, lower): (u32, f32, f32, f32), share: impl Fn(f32) -> f32, at: impl Fn(f32) -> f32) -> f32 {
+    let (mut sum, mut norm, mut freq, mut amp) = (0.0f32, 0.0f32, first, 1.0f32);
+    for _ in 0..count {
+        let seen = share(freq);
+        if seen > 0.0 {
+            sum += at(freq) * amp * seen;
+        }
+        norm += amp;
+        amp *= lower;
+        freq *= finer;
+    }
+    sum / norm
+}
+
 /// Ground of the maps before rivers & mountains, which decides where the sea is.
 #[derive(Clone, Debug)]
 pub struct Coast {
     h: Vec<f32>,
     /// Slope of the simulated relief in each cell, in meters per radian.
     slopes: Vec<Vec3>,
-    /// Largest drop from each cell to its neighbors (m).
+    /// Largest drop from each cell to its neighbors, or to the regions around if cells are finer than ~60 km, before any
+    /// change by hand (m).
     drops: Vec<f32>,
+    /// Finest waves that `h` holds already, see `refine::held_freq`.
+    pub held: f32,
     rough: f32,
     cell_rad: f32,
     gulfs: Noise3D,
@@ -111,40 +143,68 @@ pub struct Coast {
     pub meander: Noise3D,
     /// Waters that this coast cuts off from the ocean.
     pub pools: Pools,
+    /// What was changed by hand, and the part of `h` that comes from there; both are empty if nothing was.
+    pub hand: Hand,
+    lifts: Vec<f32>,
+    /// Lakes of the hollows dug that way.
+    pub ponds: Ponds,
 }
+
+/// Finest bumps of the ground changed by hand that rivers know of, as with `WIDE_BITES` (cycles per radian).
+const HAND_FREQ: f32 = 9000.0;
 
 impl Coast {
     pub fn new(mesh: &SphereMesh, elevation_m: &[f32], params: &WorldParams) -> Self {
+        Self::by_hand(mesh, elevation_m, params, Hand::new(&[], WorldSeed(0), params.planet.radius_km), Vec::new())
+    }
+
+    /// The same for a relief changed by hand: `lifts` are the heights that each cell owes to `hand` (m).
+    pub fn by_hand(mesh: &SphereMesh, elevation_m: &[f32], params: &WorldParams, hand: Hand, lifts: Vec<f32>) -> Self {
         let seed = WorldSeed::from_str(&params.seed);
         let noise = |name: &str| Noise3D::new(seed.stage_u64(name));
-        let h = elevation_m;
+        let (h, held) = (elevation_m, held_freq(mesh.avg_edge_rad));
         let ring = |i: usize| mesh.neighbors_of(i).iter().map(|&nb| nb as usize);
+        // The brush is far finer than the cells: `ground_m` adds its heights as they are. Nor must the coast next to a
+        // mountain made by hand change.
+        let natural: Vec<f32> = if lifts.is_empty() { Vec::new() } else { h.iter().zip(&lifts).map(|(h, lift)| h - lift).collect() };
+        let own = if lifts.is_empty() { h } else { &natural };
+        let largest = |i: usize| ring(i).map(|nb| (own[nb] - own[i]).abs()).fold(0.0, f32::max);
         let slope = |i: usize| {
             let toward = |nb: usize| {
                 let e = mesh.positions[nb] - mesh.positions[i];
-                e * ((h[nb] - h[i]) / e.length_sq())
+                e * ((own[nb] - own[i]) / e.length_sq())
             };
             ring(i).map(toward).fold(Vec3::ZERO, |a, b| a + b) * (2.0 / mesh.neighbors_of(i).len() as f32)
         };
         Self {
             h: h.to_vec(),
-            slopes: (0..h.len()).map(slope).collect(),
-            drops: (0..h.len()).map(|i| ring(i).map(|nb| (h[nb] - h[i]).abs()).fold(0.0, f32::max)).collect(),
+            slopes: (0..h.len()).into_par_iter().map(slope).collect(),
+            drops: if held > 0.0 { regional_drops(mesh, own) } else { (0..h.len()).into_par_iter().map(largest).collect() },
+            held,
             rough: params.tectonics.relief_roughness,
             cell_rad: mesh.avg_edge_rad,
             gulfs: noise("lod_macro"),
             coves: noise("lod_micro"),
             meander: noise("lod_valley"),
             pools: Pools::none(mesh),
+            hand,
+            lifts,
+            ponds: Ponds::default(),
         }
     }
 
-    /// Altitude of the simulation at `dir`, from the planes that go through the cells around it.
+    /// What was changed by hand at `dir`, as rivers know it.
+    #[inline]
+    pub fn touch(&self, dir: Vec3) -> Touch {
+        self.hand.at([f64::from(dir.x), f64::from(dir.y), f64::from(dir.z)], HAND_FREQ)
+    }
+
+    /// Altitude of the simulation at `dir` before any change by hand, from the planes that go through the cells around it.
     /// `weights` are those of [`SphereMesh::smooth_weights`].
     #[inline]
     pub fn regional_altitude(&self, mesh: &SphereMesh, dir: Vec3, weights: &[(usize, f32)]) -> f32 {
         let plane = |&(i, w): &(usize, f32)| {
-            let h = self.h[i];
+            let h = self.h[i] - self.lifts.get(i).copied().unwrap_or(0.0);
             // A slope must not carry land across the sea, nor the reverse.
             let shift = (dir - mesh.positions[i]).dot(self.slopes[i]);
             w * w * (h + shift.clamp(-0.75 * h.abs(), 0.75 * h.abs()))
@@ -154,33 +214,68 @@ impl Coast {
         weights.iter().map(plane).sum::<f32>() / total.max(1e-9)
     }
 
-    /// Altitude drawn at `dir` before rivers dig it (m): the sea lies where it is not positive.
-    /// `near` is any cell close to `dir`.
-    pub fn ground_m(&self, mesh: &SphereMesh, dir: Vec3, near: usize) -> f32 {
+    /// See `drops`.
+    #[inline]
+    pub fn drop_m(&self, cell: usize) -> f32 {
+        self.drops[cell]
+    }
+
+    /// Altitude of the simulation at `dir`, the largest drop around & the share of sea cells there.
+    #[inline]
+    fn region(&self, mesh: &SphereMesh, dir: Vec3, near: usize) -> (f32, f32, f32) {
         let weights = mesh.smooth_weights(dir, mesh.nearest_cell_from(dir, near));
-        let base = self.regional_altitude(mesh, dir, &weights);
         let (mut drop, mut sea) = (0.0f32, 0.0f32);
         for &(i, w) in &weights {
             drop += w * self.drops[i];
             sea += if self.h[i] <= 0.0 { w } else { 0.0 };
         }
-        let mut elev = base + self.gulfs.fbm(dir, 6, 15.0, 2.12, 0.54) * gulf_m(base, drop, self.rough);
+        (self.regional_altitude(mesh, dir, &weights), drop, sea)
+    }
+
+    /// Altitude drawn at `dir` before rivers dig it (m), or that of the lake there if the brush dug its hollow: the sea
+    /// lies where it is not positive.
+    /// `near` is any cell close to `dir`.
+    pub fn ground_m(&self, mesh: &SphereMesh, dir: Vec3, near: usize) -> f32 {
+        let elev = self.bare_m(mesh, dir, near);
+        self.ponds.sample(dir, elev, self.touch(dir).lake).filter(|lake| lake.water).map_or(elev, |lake| lake.level_m)
+    }
+
+    /// The same without the lakes that the brush made.
+    pub fn bare_m(&self, mesh: &SphereMesh, dir: Vec3, near: usize) -> f32 {
+        let (natural, drop, sea) = self.region(mesh, dir, near);
+        let touch = self.touch(dir);
+        let (base, own) = (natural + touch.lift_m, 1.0 - touch.smooth);
+        let gulf = if self.held > 0.0 {
+            octaves(GULFS, |f| 1.0 - held_share(f, self.held), |f| self.gulfs.sample(dir * f))
+        } else {
+            self.gulfs.fbm(dir, GULFS.0, GULFS.1, GULFS.2, GULFS.3)
+        };
+        let mut elev = base + gulf * gulf_m(base, drop, self.rough) * own;
         if elev.abs() < 620.0 {
             let at = [f64::from(dir.x) + 3.1, f64::from(dir.y) + 7.4, f64::from(dir.z) + 1.9];
-            let (mut sum, mut norm, mut freq, mut amp) = (0.0f32, 0.0f32, 88.0f32, 1.0f32);
-            for _ in 0..5 {
-                sum += self.coves.fbm_fine(at, 1, f64::from(freq), 2.0, 0.5) * amp;
-                norm += amp;
-                amp *= 0.53;
-                freq *= 2.15;
-            }
+            let (jut, cove) = self.cove(at);
             let slope = shore_slope(base, elev, drop, self.rough, self.cell_rad);
-            elev += sum / norm * cove_m(elev, base, drop, self.rough);
+            elev += cove * cove_m(elev, base, drop, self.rough) * own;
             if elev.abs() < 1.1 * slope / BITE_FREQ {
-                elev += bites_m(&self.coves, at, elev, slope, crag(&self.coves, at, sum / norm), WIDE_BITES, 1.0e9);
+                elev += bites_m(&self.coves, at, elev, slope, crag(&self.coves, at, jut), WIDE_BITES, 1.0e9) * own;
             }
         }
-        self.without_pools(dir, elev, base, sea)
+        self.without_pools(dir, elev, base, natural, sea)
+    }
+
+    /// Noise of the coves at `at`: in full, then without what the cells hold.
+    fn cove(&self, at: [f64; 3]) -> (f32, f32) {
+        let noise = |f: f32| self.coves.fbm_fine(at, 1, f64::from(f), 2.0, 0.5);
+        let jut = octaves(COVES, |_| 1.0, noise);
+        (jut, if self.held > 0.0 { octaves(COVES, |f| 1.0 - held_share(f, self.held), noise) } else { jut })
+    }
+
+    /// The part of `ground_m` that finer cells, able to hold waves up to `limit`, start from.
+    pub fn wide_m(&self, mesh: &SphereMesh, dir: Vec3, near: usize, limit: f32) -> f32 {
+        let (base, drop, _) = self.region(mesh, dir, near);
+        let elev = base + octaves(GULFS, |f| held_share(f, limit), |f| self.gulfs.sample(dir * f)) * gulf_m(base, drop, self.rough);
+        let at = [f64::from(dir.x) + 3.1, f64::from(dir.y) + 7.4, f64::from(dir.z) + 1.9];
+        elev + octaves(COVES, |f| held_share(f, limit), |f| self.coves.fbm_fine(at, 1, f64::from(f), 2.0, 0.5)) * cove_m(elev, base, drop, self.rough)
     }
 
     /// The same once the final relief is known: noise digs no pools of sea water behind this coast.
@@ -190,11 +285,11 @@ impl Coast {
     }
 
     /// Altitude `elev_m` of the noise at `dir`, raised where sea water could not come. `base_m` is that of the
-    /// simulation, and `sea` the share of sea cells around.
+    /// simulation, `natural_m` the same before any change by hand, and `sea` the share of sea cells around.
     #[inline]
-    pub fn without_pools(&self, dir: Vec3, elev_m: f32, base_m: f32, sea: f32) -> f32 {
-        // Far from any coast there is none at all.
-        let inland = if base_m > 0.0 { 1.0 - smoothstep(0.0, 0.05, sea) } else { 0.0 };
+    pub fn without_pools(&self, dir: Vec3, elev_m: f32, base_m: f32, natural_m: f32, sea: f32) -> f32 {
+        // Far from any coast there is none at all, not even at the bottom of a pit dug by hand.
+        let inland = if base_m.max(natural_m) > 0.0 { 1.0 - smoothstep(0.0, 0.05, sea) } else { 0.0 };
         let elev_m = elev_m + (3.0 - elev_m).max(0.0) * inland;
         // The whole hollow rises towards the altitude of the region, or rivers would have to climb out of it; low
         // hills stand where it was deepest: flats a hand above the sea would look like a beach.
@@ -243,14 +338,18 @@ pub struct Shore<'a> {
 
 impl<'a> Shore<'a> {
     pub fn around(coast: &'a Coast, mesh: &'a SphereMesh, cell: usize) -> Self {
-        let near = Self::within(coast, mesh, cell, HALF[0]);
-        if near.kind.contains(&Ground::Sea) { near } else { Self::within(coast, mesh, cell, HALF[1]) }
+        Self::as_wide(coast, mesh, cell, mesh.avg_edge_rad)
     }
 
-    fn within(coast: &'a Coast, mesh: &'a SphereMesh, cell: usize, half: f32) -> Self {
+    /// The same as wide as around a cell of `cell_rad`.
+    pub fn as_wide(coast: &'a Coast, mesh: &'a SphereMesh, cell: usize, cell_rad: f32) -> Self {
+        let near = Self::within(coast, mesh, cell, HALF[0], cell_rad);
+        if near.kind.contains(&Ground::Sea) { near } else { Self::within(coast, mesh, cell, HALF[1], cell_rad) }
+    }
+
+    fn within(coast: &'a Coast, mesh: &'a SphereMesh, cell: usize, half: f32, cell_rad: f32) -> Self {
         let center = mesh.positions[cell];
         let (east, north) = center.tangent_basis();
-        let cell_rad = mesh.avg_edge_rad;
         let mut out = Self { coast, mesh, cell, cell_rad, half: half * cell_rad, center, east, north, kind: Vec::new(), next: vec![u32::MAX; SIDE * SIDE] };
         let ground: Vec<(f32, bool)> = (0..SIDE * SIDE)
             .map(|k| {

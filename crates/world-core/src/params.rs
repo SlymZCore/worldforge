@@ -1,3 +1,4 @@
+use crate::hand::Stroke;
 use crate::sketch::Sketch;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -11,7 +12,7 @@ fn hash_f32<H: Hasher>(v: f32, state: &mut H) {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshParams {
-    /// Icosahedron subdivision level: 4 (2.5k), 5 (10k), 6 (41k), 7 (164k).
+    /// Icosahedron subdivision level: 4 (2.5k), 5 (10k), 6 (41k), 7 (164k), 8 (5.9M cells, ~10 km on Earth).
     pub subdivision: u32,
 }
 
@@ -230,6 +231,9 @@ pub struct WorldParams {
     /// Map drawn by hand that continents & mountains follow, instead of `land_fraction` & `continental_ratio`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketch: Option<Sketch>,
+    /// Changes made by hand on the finished world.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<Stroke>,
 }
 
 impl Default for WorldParams {
@@ -244,6 +248,7 @@ impl Default for WorldParams {
             atmosphere: AtmosphereParams::default(),
             climate: ClimateParams::default(),
             sketch: None,
+            edits: Vec::new(),
         }
     }
 }
@@ -256,9 +261,17 @@ pub struct PresetInfo {
     pub params: WorldParams,
 }
 
+/// Level of the worlds proposed to the user, the finest one.
+pub const FINEST: u32 = 8;
+
 impl WorldParams {
+    /// Changes made by hand that rivers & lakes must follow, in order.
+    pub fn ground_edits(&self) -> Vec<Stroke> {
+        self.edits.iter().filter(|s| s.moves_water()).cloned().collect()
+    }
+
     pub fn clamped(mut self) -> Self {
-        self.mesh.subdivision = self.mesh.subdivision.clamp(4, 7);
+        self.mesh.subdivision = self.mesh.subdivision.clamp(4, FINEST);
         self.planet.radius_km = self.planet.radius_km.clamp(1500.0, 15000.0);
         self.planet.gravity_ms2 = self.planet.gravity_ms2.clamp(2.0, 25.0);
         self.planet.axial_tilt_deg = self.planet.axial_tilt_deg.clamp(0.0, 60.0);
@@ -283,6 +296,7 @@ impl WorldParams {
         self.climate.moisture_scale = self.climate.moisture_scale.clamp(0.15, 2.2);
         self.climate.lapse_rate_c_per_km = self.climate.lapse_rate_c_per_km.clamp(2.0, 12.0);
         self.sketch = self.sketch.filter(|s| !s.is_blank());
+        self.edits = self.edits.into_iter().filter_map(Stroke::clamped).collect();
         self
     }
 
@@ -333,8 +347,9 @@ impl WorldParams {
         p
     }
 
+    /// The first one is that of the first start.
     pub fn presets() -> Vec<PresetInfo> {
-        vec![
+        let mut presets = vec![
             PresetInfo {
                 id: "terrestre".into(),
                 name: "Terrestre".into(),
@@ -365,6 +380,8 @@ impl WorldParams {
                 description: "Calottes polaires étendues, toundra et taïga dominantes (-12°C).".into(),
                 params: Self::from_preset("glaciaire", "borealis-3"),
             },
-        ]
+        ];
+        presets.iter_mut().for_each(|p| p.params.mesh.subdivision = FINEST);
+        presets
     }
 }

@@ -873,7 +873,8 @@ void main() {
 
   function run(ctx) {
     const { cam } = ctx, radius = state.params.planet.radius_km, high = (cam.camR - 1) * radius;
-    const withClouds = state.clouds !== false, withFog = state.fog !== false && high < 260;
+    // They would hide the ground from the brush.
+    const withClouds = state.clouds !== false && !brushIsOpen(), withFog = state.fog !== false && high < 260;
     if (QUALITY === 0 || !ctx.natural || isCut() || !(withClouds || state.fog !== false)) { last = null; return; }
     if (weather.version !== state.version) loadWeather();
     if (!weather.ready) return;

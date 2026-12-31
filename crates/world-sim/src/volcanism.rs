@@ -366,7 +366,7 @@ fn arc_distance_km(noise: &Noise3D, k: &Knot, on_continent: bool) -> Option<f32>
 
 /// Volcanoes of the world, the most constrained first.
 pub fn sites(world: &WorldSnapshot) -> Vec<Site> {
-    let (mesh, tec) = (&world.mesh, &world.tectonics);
+    let (mesh, tec) = (&world.plate_mesh, &world.plates);
     let noise = Noise3D::new(WorldSeed::from_str(&world.params.seed).stage_u64("volcanic_arcs"));
     let km = 1.0 / world.params.planet.radius_km;
     let n = mesh.cell_count();
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn volcanoes_of_arcs_line_up_behind_trenches() {
         let w = world();
-        let (mesh, tec) = (&w.mesh, &w.tectonics);
+        let (mesh, tec) = (&w.plate_mesh, &w.plates);
         let arc: Vec<Site> = sites(&w).into_iter().filter(|s| s.setting == Setting::Arc).collect();
         let sinking = arc.iter().filter(|a| tec.subducting[mesh.nearest_cell(a.pos)]).count();
         // The front may stray over the next cell.

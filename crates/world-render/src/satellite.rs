@@ -10,6 +10,7 @@ use crate::geology::fine_band;
 use crate::lod::SampledPoint;
 use crate::mantle::{self, Mantle};
 use crate::palette::{lerp_rgb, scale_rgb};
+use world_core::hand::by_hand;
 use world_core::math::{lerp, smoothstep};
 use world_core::noise::Noise3D;
 
@@ -90,11 +91,11 @@ pub(crate) fn color(noise: &Noise3D, at: [f64; 3], s: &SampledPoint, v: &View) -
     let grass = lerp_rgb(lerp_rgb([166, 150, 104], [116, 126, 66], smoothstep(0.22, 0.55, m)), lerp_rgb([172, 148, 94], [112, 122, 56], smoothstep(0.22, 0.55, m)), warm);
     let grass = lerp_rgb(tundra, grass, smoothstep(0.0, 6.0, t));
     let grass = lerp_rgb(grass, scale_rgb(v.woods.meadow, 0.88), 0.75);
-    c = lerp_rgb(c, scale_rgb(grass, 1.0 + 0.14 * patch), smoothstep(0.13, 0.34, m + 0.09 * patch));
+    c = lerp_rgb(c, scale_rgb(grass, 1.0 + 0.14 * patch), by_hand(smoothstep(0.13, 0.34, m + 0.09 * patch), s.hand.grass));
     // The colors of the map, but darker: from above, crowns hide their own shade.
     let woods = scale_rgb(v.woods.trees, 0.86);
     let trees = v.woods.canopy * (1.0 - smoothstep(0.55, 0.75, v.slope));
-    let line = 1.0 - smoothstep(2300.0, 3100.0, s.elev_m + 250.0 * patch);
+    let line = by_hand(1.0 - smoothstep(2300.0, 3100.0, s.elev_m + 250.0 * patch), s.hand.trees.max(0.0));
     c = lerp_rgb(c, scale_rgb(woods, 1.0 + 0.16 * patch), 0.94 * trees * line);
     // Woods follow water through dry land.
     if s.riparian > 0.15 && t > -1.0 {

@@ -19,9 +19,13 @@ use crate::terrain::RillTable;
 
 // ---------------- Memory laid out for the card ----------------
 /// Copies meant for the card are built between these addresses: no number of the simulation looks like one of
-/// them, so that every pointer can be found again & moved.
-const BASE: usize = 0x6A5B_C000_0000;
-const ROOM: usize = 3 << 30;
+/// them, so that every pointer can be found again & moved. Two numbers of cells side by side would, or one next to
+/// `u32::MAX`: nothing is built in the first 32 MB of each 4 GB, nor in the last ones.
+const BASE: usize = 0x6A5B_0200_0000;
+const BANK: usize = 1 << 32;
+const BANK_ROOM: usize = BANK - (64 << 20);
+/// The rivers of a world of 10 km take 3 to 6 GB.
+const ROOM: usize = 3 * BANK;
 const STEP: usize = 32 << 20;
 static USED: AtomicUsize = AtomicUsize::new(0);
 static READY: AtomicUsize = AtomicUsize::new(0);
@@ -38,21 +42,34 @@ extern "system" {
     fn GetProcAddress(lib: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
+/// Asks the system for the memory up to `end`; false if it has no more.
+fn commit(end: usize) -> bool {
+    loop {
+        let from = READY.load(Ordering::Relaxed);
+        if from >= end {
+            return true;
+        }
+        // SAFETY: a new range of addresses, that nothing else uses.
+        if from + STEP > ROOM || unsafe { VirtualAlloc((BASE + from) as *mut c_void, STEP, 0x3000, 4) }.is_null() {
+            return false;
+        }
+        READY.store(from + STEP, Ordering::Relaxed);
+    }
+}
+
 unsafe impl GlobalAlloc for Arena {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if !INSIDE.with(Cell::get) {
             return System.alloc(l);
         }
-        let at = USED.load(Ordering::Relaxed).next_multiple_of(l.align().max(8));
-        let end = at + l.size();
-        while READY.load(Ordering::Relaxed) < end {
-            let from = READY.load(Ordering::Relaxed);
-            if from + STEP > ROOM || VirtualAlloc((BASE + from) as *mut c_void, STEP, 0x3000, 4).is_null() {
-                return std::ptr::null_mut();
-            }
-            READY.store(from + STEP, Ordering::Relaxed);
+        let mut at = USED.load(Ordering::Relaxed).next_multiple_of(l.align().max(8));
+        if at % BANK + l.size() > BANK_ROOM {
+            at = at.next_multiple_of(BANK);
         }
-        USED.store(end, Ordering::Relaxed);
+        if l.size() > BANK_ROOM || !commit(at + l.size()) {
+            return std::ptr::null_mut();
+        }
+        USED.store(at + l.size(), Ordering::Relaxed);
         (BASE + at) as *mut u8
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -297,19 +314,26 @@ impl Card {
     /// Sends what `make` builds; pointers to other blocks must already be those of the card. `peek` notes where the
     /// interesting parts are, `done` finds them once their pointers are those of the card.
     fn lay<T, P, R>(&self, make: impl FnOnce() -> T, peek: impl FnOnce(&T) -> P, done: impl FnOnce(P, &Block) -> R) -> R {
+        self.lay_big(0, make, peek, done)
+    }
+
+    /// The same for something of up to `size` bytes, if that is much: panics if the computer has not that much memory
+    /// left, where a clone would end the program.
+    fn lay_big<T, P, R>(&self, size: usize, make: impl FnOnce() -> T, peek: impl FnOnce(&T) -> P, done: impl FnOnce(P, &Block) -> R) -> R {
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         USED.store(0, Ordering::Relaxed);
+        assert!(commit(size), "not enough memory for {size} bytes");
         let root = inside(|| ManuallyDrop::new(Box::new(make())));
         let found = peek(&root);
         let host = BASE..BASE + USED.load(Ordering::Relaxed);
         let at = self.room(host.len());
         let words = unsafe { std::slice::from_raw_parts_mut(host.start as *mut usize, host.len() / 8) };
-        for w in words.iter_mut() {
-            if (host.start..=host.end).contains(w) {
+        self.pool.install(|| words.par_iter_mut().with_min_len(1 << 16).for_each(|w| {
+            if (host.start..=host.end).contains(w) && (*w - BASE) % BANK <= BANK_ROOM {
                 *w = at as usize + *w - host.start;
             }
-        }
+        }));
         self.put(at, unsafe { std::slice::from_raw_parts(host.start as *const u8, host.len()) });
         let out = done(found, &Block { host, at });
         // A whole world leaves much more room than what comes next.
@@ -342,7 +366,7 @@ fn there<T>(at: Ptr, len: usize) -> Vec<T> {
 
 const PAD: usize = TILE_TEX_RES + 2;
 const SIDE_MOST: usize = card::SIDE_MOST;
-const NODES_MOST: usize = 60;
+const NODES_MOST: usize = SIDE_MOST + 6;
 
 /// Tiles worked out at once: small kernels leave most of the card idle.
 const BENCHES: usize = 3;
@@ -433,7 +457,9 @@ impl Card {
         let id = Arc::as_ptr(own) as *const u8 as usize;
         let known = self.parts.lock().unwrap().get(&id).and_then(std::sync::Weak::upgrade);
         let part = known.unwrap_or_else(|| {
-            let (block, at, slots) = self.lay(
+            let rivers = (&**own as &dyn std::any::Any).downcast_ref::<world_sim::rivers::RiverNetwork>();
+            let (block, at, slots) = self.lay_big(
+                rivers.map_or(0, |r| r.bytes()),
                 || Arc::new(copy(own)),
                 |a| {
                     // SAFETY: an `Arc` is one pointer.
@@ -537,7 +563,7 @@ impl CardWorld {
         macro_rules! sent {
             ($($f:ident),*) => {{
                 $(let $f = card.part(&world.$f, |v| (**v).clone(), &mut parts);)*
-                let rivers = card.part(&world.rivers, |v| v.bare(), &mut parts);
+                let rivers = card.part(&world.rivers, |v| (**v).clone(), &mut parts);
                 card.lay(
                     // SAFETY: these pointers are only followed on the card, and never dropped.
                     || unsafe { WorldSnapshot { $($f: std::mem::transmute::<Ptr, Arc<_>>($f),)* rivers: std::mem::transmute::<Ptr, Arc<_>>(rivers), params: world.params.clone(), stats: world.stats.clone() } },
@@ -546,7 +572,7 @@ impl CardWorld {
                 )
             }};
         }
-        let at = sent!(mesh, tectonics, geology, faults, raw_elevation, elevation, traces, hydro, lakes, ocean, atmo_ocean, climate, annual_climate, surface);
+        let at = sent!(mesh, tectonics, plate_mesh, plates, geology, faults, raw_elevation, elevation, traces, hydro, lakes, ocean, atmo_ocean, climate, annual_climate, surface, hand, ponds);
         let rivers = Arc::clone(parts.last().unwrap());
         let noises = card.lay(|| Noises::new(world), |n| n as *const _, |n, b| { blocks.push(b.at); b.on_card(n) });
         let own = card.lay(|| terrain.bare(), |t| t as *const Terrain, |t, b| { blocks.push(b.at); unsafe { std::slice::from_raw_parts(t as *const u8, size_of::<Terrain>()) }.to_vec() });
@@ -565,7 +591,7 @@ impl CardWorld {
         let steps = ((side as f32 * pixel_rad / (0.6 * world.mesh.avg_edge_rad)).ceil() as usize).clamp(2, 64);
         let mut hint = world.mesh.nearest_cell(pixel_dir(face, level, x0 + side as i32 / 2, y0 + side as i32 / 2));
         let middle = hint as u32;
-        if pixel_rad >= 2.4e-4 {
+        if pixel_rad >= world_sim::rivers::brook_pixel(world.mesh.avg_edge_rad) {
             return (Vec::new(), middle);
         }
         let at = |p: i32, k: usize| p + (k * (side - 1) / steps) as i32;
@@ -693,8 +719,10 @@ impl CardWorld {
             st.rill_blocks.drain(..).for_each(|p| self.card.free(p));
         }
         let mut trees = self.rivers.trees.lock().unwrap_or_else(|e| e.into_inner());
+        // Fine cells hold a few brooks each, and many of them fit in a tile.
+        let most = if world.rivers.coast.held > 0.0 { 12 * MOST } else { MOST };
         // Held here twice: no other world uses these rivers.
-        if trees.0.len() > MOST && Arc::strong_count(&self.rivers) <= 2 {
+        if trees.0.len() > most && Arc::strong_count(&self.rivers) <= 2 {
             let empty = world.rivers.empty_slot();
             for c in trees.0.drain() {
                 self.card.put(self.rivers.slots + (c * empty.len()) as u64, &empty);
@@ -739,7 +767,7 @@ impl CardWorld {
         let table = RillTable { list: plan.job(&list[..]) as *const _, len: list.len() };
         own[std::mem::offset_of!(Terrain, table)..][..size_of::<RillTable>()].copy_from_slice(bytes_of(&table));
         let terrain = plan.job(&own[..]);
-        let frame = CoarseGrid::frame(level, x0, y0, side);
+        let frame = CoarseGrid::frame(w.0.mesh.avg_edge_rad, level, x0, y0, side);
         let count = frame.3 * frame.3;
         let grid = ManuallyDrop::new(CoarseGrid { stride: frame.0, x0: frame.1, y0: frame.2, res: frame.3, flags: CoarseFlags { rills: frame.4.rills && with_rills, ..frame.4 }, nodes: there(plan.bench.nodes, count), near: there(plan.bench.near, count) });
         let grid = plan.job(&*grid);

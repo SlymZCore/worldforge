@@ -356,6 +356,10 @@ input[type="range"] {
   font-weight: 600;
   pointer-events: none;
 }
+.toast-low {
+  top: 48px;
+  background: rgba(30, 41, 59, 0.82);
+}
 
 .hidden {
   display: none !important;
@@ -820,13 +824,30 @@ input[type="range"] {
   aspect-ratio: 2;
   margin: 0 auto;
   background: #fff;
+  overflow: hidden;
 }
 
-.sketch-stage canvas {
+.sketch-stage canvas, .sketch-stage img, #sketchSheet {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+}
+
+#sketchSheet {
+  transform-origin: 0 0;
+}
+
+#sketchZoom {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+}
+
+#sketchRef {
+  object-fit: contain;
+  /* Its white lets the colors through, its lines stay above them */
+  mix-blend-mode: multiply;
 }
 
 #sketchOverlay {
@@ -859,4 +880,148 @@ input[type="range"] {
 
 .field-off {
   opacity: 0.5;
+}
+
+/* Brush that sculpts the world on screen */
+#brushCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.sculpting #globeCanvas {
+  cursor: crosshair;
+}
+
+/* Beside the panel */
+.sculpting .toast {
+  left: calc(50% + 139px);
+}
+
+.sculpting.holding #globeCanvas {
+  cursor: grab;
+}
+
+.brush-panel {
+  position: absolute;
+  top: 52px;
+  left: 14px;
+  width: 264px;
+  max-height: calc(100% - 66px);
+  overflow-y: auto;
+  z-index: 13;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  background: rgba(11, 15, 24, 0.9);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  backdrop-filter: blur(8px);
+}
+
+.brush-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.brush-head h2 {
+  margin: 0;
+}
+
+.brush-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.brush-panel .sketch-slider label {
+  width: 44px;
+}
+
+.brush-panel .sketch-slider input {
+  flex: 1;
+  min-width: 0;
+}
+
+.hud-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Worlds kept */
+.saves-dialog {
+  width: min(620px, 94vw);
+}
+
+.saves-dialog .field-inline {
+  flex: 1;
+}
+
+.saves-dialog ul {
+  list-style: none;
+  overflow-y: auto;
+}
+
+.saves-dialog li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.saves-dialog li div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.saves-dialog small {
+  display: block;
+  color: var(--muted);
+}
+
+.saves-dialog > p {
+  padding: 16px;
+  color: var(--muted);
+}
+
+.ruler {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.ruler path { fill: none; stroke-linecap: round; }
+.ruler-edge { stroke: rgba(8, 12, 22, 0.75); stroke-width: 5; }
+.ruler-line { stroke: #fde047; stroke-width: 2; }
+.ruler circle { fill: #fde047; stroke: #0b0f18; stroke-width: 1.5; }
+.ruler text {
+  fill: #fff;
+  stroke: rgba(8, 12, 22, 0.85);
+  stroke-width: 4;
+  paint-order: stroke;
+  font: 600 14px "Segoe UI", system-ui, sans-serif;
+  text-anchor: middle;
+}
+.measuring { cursor: crosshair; }
+
+.map-scale { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.map-scale i { height: 5px; border: 1.5px solid currentColor; border-top: 0; }
+.map-scale b { font-weight: 600; }
+#sketchScale {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(8, 12, 22, 0.75);
+  color: #fff;
+  font-size: 12px;
+  pointer-events: none;
 }

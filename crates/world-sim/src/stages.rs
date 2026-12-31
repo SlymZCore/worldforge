@@ -1,6 +1,7 @@
 use crate::erosion;
 use crate::lakes::{balance_water, LakeMap};
 use crate::mouths::Coast;
+use crate::ponds::Ponds;
 use crate::rivers::{self, RiverNetwork};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -9,11 +10,13 @@ use world_core::noise::Noise3D;
 use world_core::state::precipitation_mm;
 use world_core::{
     AtmoOceanState, ClimateState, ElevationState, ErosionTraces,
-    HydroState, Landform, SphereMesh, TectonicState, WorldParams, WorldSeed, YearCycle,
+    Hand, HydroState, Landform, SphereMesh, TectonicState, WorldParams, WorldSeed, YearCycle,
 };
 
 /// Stage 7: local slope, upstream cell count, rivers & lakes along the drainage network of the eroded
-/// relief, fed by the annual rain that falls on it.
+/// relief, fed by the annual rain that falls on it. `hand` is what was changed by hand, with its share in the altitude
+/// of each cell.
+#[allow(clippy::too_many_arguments)]
 pub fn run_hydro(
     mesh: &SphereMesh,
     params: &WorldParams,
@@ -21,6 +24,7 @@ pub fn run_hydro(
     elev: &ElevationState,
     annual_climate: &ClimateState,
     traces: &ErosionTraces,
+    hand: Option<(&Hand, &[f32])>,
 ) -> (HydroState, RiverNetwork, LakeMap) {
     let n = mesh.cell_count();
     let cell_m = (mesh.avg_edge_rad * params.planet.radius_km * 1000.0).max(1.0);
@@ -41,7 +45,12 @@ pub fn run_hydro(
         .collect();
 
     let mut water = balance_water(mesh, &elev.elevation_m, annual_climate);
-    let coast = Coast::new(mesh, &elev.elevation_m, params).settled(mesh);
+    crate::stop::check();
+    let coast = match hand {
+        Some((hand, lifts)) => Coast::by_hand(mesh, &elev.elevation_m, params, hand.clone(), lifts.to_vec()),
+        None => Coast::new(mesh, &elev.elevation_m, params),
+    }
+    .settled(mesh);
     rivers::end_at_the_shore(mesh, &elev.elevation_m, &coast, traces, &mut water);
     let flow_acc = erosion::accumulate(&water.drainage, &elev.elevation_m, |_| 1.0);
 
@@ -49,13 +58,20 @@ pub fn run_hydro(
     let rugged: Vec<f32> = (0..n)
         .map(|i| {
             let h = &elev.elevation_m;
-            let drops = mesh.neighbors_of(i).iter().map(|&nb| (h[nb as usize] - h[i]).abs());
             let uplift = tec.orogeny_lift_m[i] + 0.72 * tec.paleo_relief_m[i];
-            rivers::ruggedness(uplift, h[i], drops.fold(0.0, f32::max))
+            coast.touch(mesh.positions[i]).rugged(|made_m| rivers::ruggedness(uplift, h[i], coast.drop_m(i).max(made_m)))
         })
         .collect();
+    crate::stop::check();
     let beds = rivers::grade_beds(mesh, &elev.elevation_m, &rugged, &mut water, radius_m);
-    let rivers = RiverNetwork::build(mesh, coast, elev, &water, traces, annual_climate, &slope, &beds, &rugged, radius_m);
+    let mut rivers = RiverNetwork::build(mesh, coast, elev, &water, traces, annual_climate, &slope, &beds, &rugged, radius_m);
+    if !rivers.coast.hand.is_empty() {
+        // Where rain, or a river from elsewhere, makes up for what the sun takes back
+        rivers.coast.ponds = Ponds::of(mesh, &rivers, |i| {
+            let (rain_mm, temp_c) = (precipitation_mm(annual_climate.moisture[i]), annual_climate.temperature_c[i]);
+            rain_mm > 0.5 * erosion::evaporation_capacity_mm(temp_c) || water.discharge[i].sqrt() > 0.004
+        });
+    }
     let discharge_m3s = (0..n).map(|i| rivers.discharge_m3s(i, params.planet.radius_km)).collect();
     let landform = (0..n)
         .map(|i| {

@@ -7,6 +7,7 @@
 use crate::erosion::{
     evaporation_capacity_mm, land_evaporation_mm, route_drainage, runoff, Drainage,
 };
+use crate::refine::BROAD_RAD;
 use world_core::math::{smoothstep, Vec3};
 use world_core::noise::Noise3D;
 use world_core::state::precipitation_mm;
@@ -32,15 +33,21 @@ const WET_AGE_INFLOW: f32 = 2.5;
 /// Salt only builds up under little rain (mm per year).
 const SALT_MAX_RAIN_MM: f32 = 550.0;
 
+/// Height of a salt desert above its lowest point (m).
+const SALT_RISE_M: f32 = 35.0;
+
 /// Depth of a hollow of a single cell whose lake covers `share` of it (m).
 pub fn lone_hollow_m(share: f32) -> f32 {
     LONE_DEPTH_M + 1.0 + LONE_RANGE_M * share.clamp(MIN_COVER, 1.0)
 }
 
 /// Share of a flooded cell that is under water, from its depth below the sill of a hollow of `cells`.
-fn open_cover(depth_m: f32, cells: usize) -> f32 {
+fn open_cover(mesh: &SphereMesh, depth_m: f32, cells: usize) -> f32 {
     if cells == 1 {
         ((depth_m - LONE_DEPTH_M) / LONE_RANGE_M).clamp(MIN_COVER, 1.0)
+    } else if mesh.avg_edge_rad < BROAD_RAD {
+        // Few islands stand in a cell of ~10 km.
+        (depth_m / 8.0).clamp(0.75, 1.0)
     } else {
         (depth_m / 25.0).clamp(0.30, 1.0)
     }
@@ -110,9 +117,13 @@ pub fn balance_water(mesh: &SphereMesh, h: &[f32], climate: &ClimateState) -> Wa
     let n = h.len();
     let loss = |i: usize| mesh.areas[i] * evaporation(climate, i);
     let mut sinks: Vec<u32> = Vec::new();
+    // What each sink loses once full, and hollows that were closed until more water came.
+    let mut holds: Vec<f32> = Vec::new();
+    let mut open = vec![false; n];
     let mut pass = 0;
     loop {
         pass += 1;
+        crate::stop::check();
         let net = route_drainage(mesh, h, &sinks);
 
         // Group flooded cells by hollow; receivers come first, so the outlet opens each group.
@@ -152,7 +163,7 @@ pub fn balance_water(mesh: &SphereMesh, h: &[f32], climate: &ClimateState) -> Wa
         }
 
         for hollow in hollows.iter_mut().filter(|b| b.cells.len() == 1) {
-            hollow.loss *= open_cover(net.filled[hollow.bottom] - h[hollow.bottom], 1);
+            hollow.loss *= open_cover(mesh, net.filled[hollow.bottom] - h[hollow.bottom], 1);
         }
 
         // Carry water downstream; a hollow settles its balance at its outlet, reached last.
@@ -166,8 +177,8 @@ pub fn balance_water(mesh: &SphereMesh, h: &[f32], climate: &ClimateState) -> Wa
             if hollow_of[i] != NO_LAKE {
                 let hollow = &hollows[hollow_of[i] as usize];
                 if hollow.outlet == i {
-                    if discharge[i] < hollow.loss {
-                        new_sinks.push(hollow.bottom as u32);
+                    if discharge[i] < hollow.loss && !open[hollow.bottom] {
+                        new_sinks.push((hollow.bottom as u32, hollow.loss));
                     }
                     discharge[i] = (discharge[i] - hollow.loss).max(0.0);
                 }
@@ -177,9 +188,15 @@ pub fn balance_water(mesh: &SphereMesh, h: &[f32], climate: &ClimateState) -> Wa
                 discharge[r] += discharge[i];
             }
         }
-        if !new_sinks.is_empty() && pass < MAX_PASSES {
-            // These hollows never overflow: their bottom ends the rivers around them.
-            sinks.extend(new_sinks);
+        // Rivers that used to flow elsewhere may end in a sink. With more water than it can lose, it overflows:
+        // otherwise its lake would rise past its sill and drown the plains around.
+        let fed: Vec<u32> = sinks.iter().zip(&holds).filter(|(&s, &hold)| discharge[s as usize] > hold).map(|(&s, _)| s).collect();
+        if !(new_sinks.is_empty() && fed.is_empty()) && pass < MAX_PASSES {
+            for &s in &fed {
+                open[s as usize] = true;
+            }
+            // The others never overflow: their bottom ends the rivers around them.
+            (sinks, holds) = sinks.into_iter().zip(holds).filter(|&(s, _)| !open[s as usize]).chain(new_sinks).unzip();
             continue;
         }
 
@@ -198,11 +215,11 @@ pub fn balance_water(mesh: &SphereMesh, h: &[f32], climate: &ClimateState) -> Wa
             for &c in &hollow.cells {
                 let i = c as usize;
                 map.lake_of[i] = id;
-                map.cover[i] = open_cover(lake.level_m - h[i], hollow.cells.len());
+                map.cover[i] = open_cover(mesh, lake.level_m - h[i], hollow.cells.len());
             }
         }
         fill_closed_lakes(&net, h, &sinks, &discharge, loss, &mut map);
-        spread_salt(&net, &sinks, &discharge, loss, climate, &mut map);
+        spread_salt(&net, h, &sinks, &discharge, loss, climate, &mut map);
         for i in 0..n {
             if map.lake_of[i] != NO_LAKE {
                 map.near[i] = true;
@@ -266,6 +283,7 @@ fn fill_closed_lakes(
 /// Floods closed basins as in wetter ages: what lies outside the present lake is a salt desert.
 fn spread_salt(
     net: &Drainage,
+    h: &[f32],
     sinks: &[u32],
     discharge: &[f32],
     loss: impl Fn(usize) -> f32,
@@ -292,6 +310,10 @@ fn spread_salt(
         }
         let flooded = (water[k] / loss(i)).min(1.0);
         water[k] = if flooded < 1.0 { 0.0 } else { water[k] - loss(i) };
+        // It settles at the bottom, where fine cells tell it from the slopes around.
+        if map.cell_rad < BROAD_RAD && h[i] > h[sinks[k] as usize] + SALT_RISE_M {
+            continue;
+        }
         let fresh = map.lake_at(i).is_some_and(|l| !l.closed);
         let dry = 1.0 - smoothstep(0.7, 1.0, precipitation_mm(climate.moisture[i]) / SALT_MAX_RAIN_MM);
         // Frozen ground hides its salt under snow & moss.
@@ -377,7 +399,9 @@ impl LakeMap {
         let main = self.lakes.get(main as usize)?;
         let coast = noise.fbm_band(dir + Vec3::new(11.4, 2.8, 7.6), 6, 1.3 / self.cell_rad, 2.1, 0.55, nyquist);
         // The noise vanishes at cell centers, so that tiny lakes survive and no pond appears apart.
-        field += coast * 1.3 * (2.0 * (1.0 - main_weight)).min(1.0) * (2.0 * lake_weight).min(1.0) * (1.0 - 2.5 * others).max(0.0);
+        // Fine cells tell the open water from the shores by themselves.
+        let open = if self.cell_rad < BROAD_RAD { 1.0 - 0.7 * smoothstep(0.8, 1.0, lake_weight) } else { 1.0 };
+        field += coast * open * 1.3 * (2.0 * (1.0 - main_weight)).min(1.0) * (2.0 * lake_weight).min(1.0) * (1.0 - 2.5 * others).max(0.0);
         Some(LakeSample {
             water: field > 0.0,
             shore: smoothstep(-0.45, 0.0, field),

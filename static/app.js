@@ -907,13 +907,14 @@ gl.bindTexture(gl.TEXTURE_2D, beds.texture);
 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 0]));
 
 async function loadBeds() {
-  const version = (beds.version = state.version);
+  const asked = (beds.asked = {});
+  beds.version = state.version;
   try {
     const res = await fetch("/api/strata");
     if (!res.ok) throw new Error("strata");
     const buf = await res.arrayBuffer();
     const [count, cells] = new Uint32Array(buf, 0, 2);
-    if (cells !== BED_CELLS || beds.version !== version) return;
+    if (cells !== BED_CELLS || beds.asked !== asked) return;
     const rows = new Int32Array(48).fill(-1);
     new Uint32Array(buf, 12, count).forEach((rock, i) => { if (rock < 48) rows[rock] = i; });
     const all = new Uint8Array(count * 2 * BED_CELLS * 4);
@@ -1540,16 +1541,22 @@ function tileKey(ver, layer, face, level, x, y) {
   return `${ver}:${layer}:${face}:${level}:${x}:${y}`;
 }
 
+function freeTile(entry) {
+  for (const t of [entry.tex, entry.rocks, entry.kinds, entry.light, entry.space, entry.shore, entry.lift]) if (t) gl.deleteTexture(t);
+  for (const b of [entry.heightBuf, entry.scatter?.buf]) if (b) gl.deleteBuffer(b);
+}
+
+// Replaced tiles, which what runs over several frames may still read
+const replaced = [];
+
 function evictOldTiles() {
+  while (replaced.length && state.frameCounter - replaced[0].lastUsed > 60) freeTile(replaced.shift());
   if (state.tileCache.size <= MAX_CACHE_TILES) return;
 
   // 1. First drop any stale tiles from previous world versions or layers, once off screen
   for (const [k, entry] of state.tileCache.entries()) {
     if (entry.state === "ready" && state.frameCounter - entry.lastUsed > 60 && (entry.version !== state.version || entry.layer !== state.layer)) {
-      if (entry.tex) gl.deleteTexture(entry.tex);
-      for (const t of [entry.rocks, entry.kinds, entry.light, entry.space, entry.shore, entry.lift]) if (t) gl.deleteTexture(t);
-      if (entry.heightBuf) gl.deleteBuffer(entry.heightBuf);
-      if (entry.scatter) gl.deleteBuffer(entry.scatter.buf);
+      freeTile(entry);
       state.tileCache.delete(k);
     }
   }
@@ -1562,12 +1569,26 @@ function evictOldTiles() {
   const toDrop = state.tileCache.size - MAX_CACHE_TILES + 32;
   for (let i = 0; i < Math.min(toDrop, entries.length); i++) {
     const [k, entry] = entries[i];
-    if (entry.tex) gl.deleteTexture(entry.tex);
-    for (const t of [entry.rocks, entry.kinds, entry.light, entry.space, entry.shore, entry.lift]) if (t) gl.deleteTexture(t);
-    if (entry.heightBuf) gl.deleteBuffer(entry.heightBuf);
-    if (entry.scatter) gl.deleteBuffer(entry.scatter.buf);
+    freeTile(entry);
     state.tileCache.delete(k);
   }
+}
+
+// Goes on to a version of the world that only differs where `touched` tells: all tiles stay on screen, and those
+// marked as stale are asked for again as they are drawn.
+function keepTiles(version, touched) {
+  const before = state.version;
+  for (const [key, entry] of [...state.tileCache]) {
+    if (entry.version !== before) continue;
+    const [, layer, face, level, x, y] = key.split(":");
+    state.tileCache.delete(key);
+    state.tileCache.set(tileKey(version, layer, face, level, x, y), entry);
+    entry.version = version;
+    entry.stale ||= touched(Number(face), Number(level), Number(x), Number(y));
+  }
+  if (state.view?.version === before) state.view = { ...state.view, version };
+  if (beds.version === before) beds.version = version; // the seed alone decides on them
+  state.version = version;
 }
 
 function requestTile(face, level, x, y, priority, hidden = false) {
@@ -1580,7 +1601,8 @@ function requestTile(face, level, x, y, priority, hidden = false) {
     inflight.hidden = hidden;
     return;
   }
-  if (state.tileCache.has(key) || state.pendingKeys.has(key)) return;
+  const known = state.tileCache.get(key);
+  if ((known && !known.stale) || state.pendingKeys.has(key)) return;
   state.pendingKeys.add(key);
   state.pendingQueue.push({ key, ver, layer, face, level, x, y, priority, hidden });
 }
@@ -1626,6 +1648,9 @@ function buildReliefAttributes(heights, tileStep, tops) {
   return out;
 }
 
+const tileAbove = ({ entry, face, level, step, u0, v0 }, rise) =>
+  state.tileCache.get(tileKey(entry.version, entry.layer, face, level - rise, Math.round((u0 + 1) / step) >> rise, Math.round((v0 + 1) / step) >> rise));
+
 // Heights of a tile, eased near its sides to those of the coarser tiles drawn next to it, so that no
 // gap opens between them. `rises` tells how many levels coarser each side is (left, right, low, high), and
 // STITCH how many vertices wide the strip is.
@@ -1634,7 +1659,7 @@ function stitchedHeights(item, rises) {
   const x = Math.round((item.u0 + 1) / item.step), y = Math.round((item.v0 + 1) / item.step);
   rises.forEach((rise, side) => {
     if (!rise) return;
-    const up = state.tileCache.get(tileKey(item.entry.version, item.entry.layer, item.face, item.level - rise, x >> rise, y >> rise));
+    const up = tileAbove(item, rise);
     if (!up || up.state !== "ready") return;
     const k = 1 / (1 << rise), ox = (x & ((1 << rise) - 1)) * (N - 1) * k, oy = (y & ((1 << rise) - 1)) * (N - 1) * k;
     const h = up.rawHeights;
@@ -1680,14 +1705,17 @@ function stitchTiles(drawList) {
       return 0; // finer tiles there: they come to this one
     });
     const wanted = rises.join();
-    if (wanted === (item.entry.stitch || "0,0,0,0") || budget-- <= 0) continue;
-    item.entry.stitch = wanted;
+    // The tiles that the edges come from may be replaced.
+    const from = rises.map((rise) => rise && tileAbove(item, rise)?.id).join();
+    if ((wanted === (item.entry.stitch || "0,0,0,0") && from === (item.entry.stitchedFrom || "0,0,0,0")) || budget-- <= 0) continue;
+    Object.assign(item.entry, { stitch: wanted, stitchedFrom: from });
     const heights = wanted === "0,0,0,0" ? item.entry.rawHeights : stitchedHeights(item, rises);
     gl.bindBuffer(gl.ARRAY_BUFFER, item.entry.heightBuf);
     gl.bufferData(gl.ARRAY_BUFFER, buildReliefAttributes(heights, item.step, item.entry.tops), gl.STATIC_DRAW);
   }
 }
 
+let tilesMade = 0;
 function pumpTileQueue() {
   if (state.inFlight >= MAX_CONCURRENT_FETCH || state.pendingQueue.length === 0) return;
   // A coarse view of everything first, then whatever covers most of the screen: the ground at the feet
@@ -1700,7 +1728,8 @@ function pumpTileQueue() {
     const job = state.pendingQueue.shift();
     state.pendingKeys.delete(job.key);
     if (job.ver !== state.version || job.layer !== state.layer) continue;
-    if (state.tileCache.has(job.key) || state.inFlightMap.has(job.key)) continue;
+    const old = state.tileCache.get(job.key);
+    if ((old && !old.stale) || state.inFlightMap.has(job.key)) continue;
 
     const controller = new AbortController();
     state.inFlightMap.set(job.key, {
@@ -1710,7 +1739,7 @@ function pumpTileQueue() {
       neededFrame: state.frameCounter,
       hidden: job.hidden,
     });
-    state.tileCache.set(job.key, { state: "loading", lastUsed: state.frameCounter });
+    if (!old) state.tileCache.set(job.key, { state: "loading", lastUsed: state.frameCounter });
     state.inFlight++;
 
     const url = `/api/tile?ver=${job.ver}&face=${job.face}&level=${job.level}&x=${job.x}&y=${job.y}&layer=${encodeURIComponent(job.layer)}`;
@@ -1726,7 +1755,7 @@ function pumpTileQueue() {
         if (!state.inFlightMap.delete(job.key)) return; // already aborted
         state.inFlight = Math.max(0, state.inFlight - 1);
         if (job.ver !== state.version || job.layer !== state.layer) {
-          state.tileCache.delete(job.key);
+          if (state.tileCache.get(job.key)?.state === "loading") state.tileCache.delete(job.key);
           pumpTileQueue();
           return;
         }
@@ -1778,8 +1807,11 @@ function pumpTileQueue() {
         const shores = new Uint8Array(buf, kindsAt + kindBytes * 5 + spaceBytes, kindBytes * 4);
         const shore = rocks ? upload(gl.RGBA8, TILE_TEX_RES, gl.RGBA, shores) : null;
 
+        const former = state.tileCache.get(job.key);
+        if (former?.stale) replaced.push(former);
         state.tileCache.set(job.key, {
           state: "ready",
+          id: ++tilesMade,
           tex,
           fresh: isPhysical && hasFreshWater(shores),
           heightBuf,
@@ -2050,6 +2082,10 @@ function selectQuadtreeNodes(cam, aspect, reliefExag, { version, layer }, stream
     // Crisp 1:1 screen pixel density without over-subdividing orbital tiles (LoD 2..3 from orbit, down to LoD 17 close-up)
     const threshold = entry.wasSplit ? splitRatio * 0.76 : splitRatio;
     const wantSplit = level < MAX_LOD_LEVEL && (level < 2 || ratio > threshold);
+
+    // What an edit has changed is drawn as it was until the new tile comes. Those under finer ones come last: only the
+    // edges of these depend on them, see stitchedHeights.
+    if (streaming && entry.stale) requestTile(face, level, x, y, priority, (wantSplit && !entry.scatter) || isHidden(entry, 0xffff));
 
     if (wantSplit) {
       const cLevel = level + 1;
@@ -2436,6 +2472,7 @@ function renderLoop() {
   if (state.showAxis && state.altitude > 0.05) drawAxis(viewProjRot, cam);
 
   frame.end();
+  drawBrush(cam, reliefExag, drawList);
 
   if (state.frameCounter % 8 === 0) {
     updateLodHud(drawList, cam);
@@ -2454,7 +2491,19 @@ function setToast(msg) {
   }
 }
 
-function updateStatsUI(stats) {
+// The lowest & highest altitudes that a click can find. `stats` only has the means of whole cells.
+async function fetchExtremes() {
+  const [min, max] = ["statMinElev", "statMaxElev"].map((id) => document.getElementById(id));
+  min.textContent = max.textContent = "…";
+  const res = await fetch("/api/extremes");
+  const found = res.ok ? await res.json() : null;
+  // Another world has been made meanwhile: its own search fills them.
+  if (found?.version !== state.version) return;
+  min.textContent = `${Math.round(found.min_elevation_m)} m`;
+  max.textContent = `+${Math.round(found.max_elevation_m)} m`;
+}
+
+function updateStatsUI(stats, extremes = true) {
   document.getElementById("statCells").textContent = stats.cell_count.toLocaleString("fr-FR");
   document.getElementById("statRes").textContent = `~${Math.round(stats.avg_cell_km)} km`;
   const radius = state.params ? state.params.planet.radius_km : EARTH_RADIUS_KM;
@@ -2463,8 +2512,7 @@ function updateStatsUI(stats) {
     `${Math.round((4 * Math.PI * radius * radius) / 1e6).toLocaleString("fr-FR")} M km²`;
   document.getElementById("statLand").textContent = `${(stats.land_fraction * 100).toFixed(1)}%`;
   document.getElementById("statTemp").textContent = `${stats.mean_temp_c.toFixed(1)} °C`;
-  document.getElementById("statMinElev").textContent = `${Math.round(stats.min_elevation_m)} m`;
-  document.getElementById("statMaxElev").textContent = `+${Math.round(stats.max_elevation_m)} m`;
+  if (extremes) fetchExtremes();
   document.getElementById("statTotalMs").textContent = `${stats.total_ms.toFixed(1)} ms`;
 
   const list = document.getElementById("pipelineList");
@@ -2604,7 +2652,7 @@ function readParamsFromControls() {
 // settings are used. The server would make all the worlds asked for, in any order.
 let making = null, waiting = null;
 function generateWorld() {
-  if (!making) return (making = makeWorld().finally(() => { making = null; }));
+  if (!making) return (making = makeWorld(readParamsFromControls()).finally(() => { making = null; }));
   waiting ??= making.catch(() => {}).then(() => {
     waiting = null;
     return generateWorld();
@@ -2612,16 +2660,35 @@ function generateWorld() {
   return waiting;
 }
 
-async function makeWorld() {
+// Exactly the world of these settings: the sliders would round them, and give another one.
+async function remakeWorld(params) {
+  while (making || waiting) await (waiting ?? making).catch(() => {});
+  const before = state.params;
+  state.params = params;
+  syncControlsFromParams(params);
+  let done = false;
+  try {
+    done = await (making = makeWorld(params).finally(() => { making = null; }));
+  } finally {
+    if (!done && state.params === params) {
+      state.params = before;
+      syncControlsFromParams(before);
+    }
+  }
+  return done;
+}
+
+const askWorld = (params, how = "") => fetch(`/api/generate${how}`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(params),
+});
+
+async function makeWorld(params) {
   setToast("Simulation…");
   try {
     const base = state.params;
-    const params = readParamsFromControls();
-    const res = await fetch("/api/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
-    });
+    const res = await askWorld(params, "?draft=1");
     if (!res.ok) {
       const { error } = await res.json().catch(() => ({}));
       stopTimelinePlayback();
@@ -2631,36 +2698,77 @@ async function makeWorld() {
     const data = await res.json();
     // A preset or a sketch chosen meanwhile is for the next world.
     if (state.params === base) state.params = data.params;
-    state.version = data.version;
-    updateStatsUI(data.stats);
+    showWorld(data);
     showSketchState(data.params);
-    fetchFlowFields();
     return true;
   } finally {
     setToast(null);
   }
 }
 
-function adoptWorld({ params, version, stats }) {
-  state.params = params;
-  state.version = version;
-  syncControlsFromParams(params);
-  updateStatsUI(stats);
-  fetchFlowFields();
+// Settings of the world on screen, and whether it has been sculpted since it is there
+let worldShown = null, sculpted = false;
+const planetOf = ({ edits, ...planet }) => JSON.stringify(planet);
+
+function showWorld({ params, version, stats, draft }) {
+  const same = worldShown && planetOf(worldShown) === planetOf(params);
+  const strokes = same ? changedStrokes(worldShown.edits, params.edits) : [];
+  sculpted = same && (sculpted || strokes.length > 0);
+  worldShown = params;
+  // Once rivers have followed, anything may have moved a little.
+  const near = strokes.length > 0 && (draft || !strokes.some(({ tool }) => ["raise", "smooth", "rough", "lake"].includes(tool)));
+  if (sculpted) keepTiles(version, near ? touchedBy(strokes, params.planet.radius_km) : () => true);
+  else state.version = version;
+  // A search among all summits would be too long after each stroke.
+  const pending = document.getElementById("statMaxElev").textContent === "…";
+  updateStatsUI(stats, !strokes.length || (pending && !draft));
+  if (!strokes.length) fetchFlowFields();
+  showEdits(params);
+  if (draft) (sculpted ? refineLater : refineWorld)(params, version);
+}
+
+// A world on cells of 10 km takes half a minute: the same one on cells of 60 km is shown meanwhile. The server gives
+// up as soon as another world is asked for, and only refines the world it shows.
+let refinements = 0;
+async function refineWorld(params, version) {
+  const turn = ++refinements;
+  const note = document.getElementById("refineNote");
+  note.textContent = sculpted ? "Les cours d'eau s'adaptent au relief…" : "Affinage à 10 km…";
+  note.classList.remove("hidden");
+  try {
+    const res = await askWorld(params, `?of=${version}`);
+    const world = res.ok ? await res.json() : null;
+    if (world && state.version === version) showWorld(world);
+    // Another window may have asked for the same one first.
+    else if (res.status === 409) await followWorld();
+  } catch { /* the draft stays */ } finally {
+    if (turn === refinements) note.classList.add("hidden");
+  }
+}
+
+function adoptWorld(world) {
+  // The same world in more detail must not undo what is being typed.
+  if (JSON.stringify(world.params) !== JSON.stringify(state.params)) {
+    // Nor the strokes on their way.
+    state.params = brush.sending ? withEdits(world.params, brush.edits) : world.params;
+    syncControlsFromParams(world.params);
+  }
+  showWorld(world);
 }
 
 // All windows share the world of the server: shows the one that another window has made.
-let following = false;
-async function followWorld() {
-  if (following || making) return;
-  following = true;
-  try {
-    const res = await fetch("/api/state");
-    const world = res.ok ? await res.json() : null;
-    if (world && !making) adoptWorld(world);
-  } catch { /* the next tile refused asks again */ } finally {
-    following = false;
-  }
+let following = null;
+function followWorld() {
+  if (making) return;
+  return (following ??= (async () => {
+    try {
+      const res = await fetch("/api/state");
+      const world = res.ok ? await res.json() : null;
+      if (world && !making && world.version !== state.version) adoptWorld(world);
+    } catch { /* the next tile refused asks again */ } finally {
+      following = null;
+    }
+  })());
 }
 
 function scheduleGenerate(delayMs = 90) {
@@ -2867,7 +2975,9 @@ canvas.addEventListener("pointerdown", (e) => {
   state.dragMoved = false;
   state.lastX = e.clientX;
   state.lastY = e.clientY;
-  if (e.button === 2 || (e.button === 0 && e.shiftKey)) {
+  if ((brushIsOpen() || globeRuler.on) && (e.button === 1 || brush.hand)) {
+    state.dragMode = "pan";
+  } else if (e.button === 2 || (e.button === 0 && e.shiftKey)) {
     state.dragMode = "look"; // Yaw (heading) + Pitch (tilt to horizontal)
   } else if (e.button === 1 || (e.button === 0 && e.altKey)) {
     state.dragMode = "roll"; // Roll around camera forward axis
@@ -2908,7 +3018,7 @@ canvas.addEventListener("pointermove", (e) => {
 });
 
 canvas.addEventListener("pointerup", (e) => {
-  if (!state.dragMoved && state.dragMode === "pan") {
+  if (!state.dragMoved && state.dragMode === "pan" && !brushIsOpen()) {
     probeAtClientPos(e.clientX, e.clientY);
   }
   state.dragging = false;
@@ -2917,7 +3027,7 @@ canvas.addEventListener("pointerup", (e) => {
 
 canvas.addEventListener("dblclick", (e) => {
   // With Shift or Alt, the button tilts or rolls the camera
-  if (state.dragMoved || e.shiftKey || e.altKey) return;
+  if (state.dragMoved || e.shiftKey || e.altKey || brushIsOpen()) return;
   flyToClientPos(e.clientX, e.clientY);
 });
 
@@ -3123,6 +3233,7 @@ document.getElementById("btnResetCam").addEventListener("click", () => {
 });
 
 document.getElementById("btnRandomSeed").addEventListener("click", () => {
+  if (!dropEdits()) return;
   const words = ["aethel", "gaia", "kronos", "nyx", "solis", "thalassa", "boreas", "atlas"];
   const w = words[Math.floor(Math.random() * words.length)];
   const n = Math.floor(100 + Math.random() * 900);
@@ -3133,6 +3244,10 @@ document.getElementById("btnRandomSeed").addEventListener("click", () => {
 document.getElementById("presetSelect").addEventListener("change", (e) => {
   const found = state.presets.find((p) => p.id === e.target.value);
   if (!found) return;
+  if (!dropEdits()) {
+    e.target.value = state.params.preset;
+    return;
+  }
   const p = structuredClone(found.params);
   p.mesh.subdivision = parseInt(document.getElementById("subdivSelect").value, 10);
   state.params = p;
@@ -3185,7 +3300,10 @@ document.getElementById("radiusPreset").addEventListener("change", (e) => {
 });
 document.getElementById("subdivSelect").addEventListener("change", () => scheduleGenerate(10));
 document.getElementById("couplingPasses").addEventListener("change", () => scheduleGenerate(10));
-document.getElementById("seedInput").addEventListener("change", () => scheduleGenerate(10));
+document.getElementById("seedInput").addEventListener("change", (e) => {
+  if (dropEdits()) scheduleGenerate(10);
+  else e.target.value = state.params.seed;
+});
 
 // ---------------- Flat Map Modal ----------------
 const flatModal = document.getElementById("flatMapModal");
@@ -3244,23 +3362,40 @@ async function init() {
   adoptWorld(initial);
   requestAnimationFrame(renderLoop);
   await restoreAfterReload();
+  await refineOldWorld();
+}
+
+// The first time this version runs, the world that was open on cells of 60 km goes on with cells of 10 km. From then
+// on, only the menu tells.
+async function refineOldWorld() {
+  const key = "worldforge.10km";
+  if (localStorage.getItem(key)) return;
+  localStorage.setItem(key, "1");
+  if (state.params.mesh.subdivision !== 7) return;
+  const params = structuredClone(state.params);
+  params.mesh.subdivision = 8;
+  await remakeWorld(params);
 }
 
 // ---------------- Reload ----------------
-// What is kept across "Recharger": the world and where it was looked at.
+// What is kept across "Recharger", as in a save: the world and where it was looked at.
 const RELOAD_KEY = "worldforge.reload";
 const RELOAD_VIEW = ["lat", "lon", "altitude", "heading", "pitch", "roll"];
+
+const currentView = () => ({ layer: state.layer, view: Object.fromEntries(RELOAD_VIEW.map((key) => [key, state[key]])) });
+
+function showView({ layer, view }) {
+  for (const key of RELOAD_VIEW) state[key] = view[key];
+  document.querySelector(`.tab[data-layer="${layer}"]`)?.click();
+}
 
 async function restoreAfterReload() {
   const saved = JSON.parse(sessionStorage.getItem(RELOAD_KEY) || "null");
   if (!saved) return;
   sessionStorage.removeItem(RELOAD_KEY);
-  for (const key of RELOAD_VIEW) state[key] = saved.view[key];
-  document.querySelector(`.tab[data-layer="${saved.layer}"]`)?.click();
+  showView(saved);
   if (JSON.stringify(saved.params) !== JSON.stringify(state.params)) {
-    syncControlsFromParams(saved.params);
-    state.params = saved.params;
-    await generateWorld();
+    await remakeWorld(saved.params);
   }
 }
 
@@ -3278,8 +3413,7 @@ async function reloadApp() {
       alert(`Rechargement impossible :\n\n${message}`);
       return;
     }
-    const view = Object.fromEntries(RELOAD_VIEW.map((key) => [key, state[key]]));
-    sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ params: state.params, layer: state.layer, view }));
+    sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ params: state.params, ...currentView() }));
     if (await res.json()) {
       // Until the next program answers, if only to say that it is computing its world.
       for (;;) {

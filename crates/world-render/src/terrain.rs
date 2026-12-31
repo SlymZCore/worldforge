@@ -1,6 +1,6 @@
 //! Fine relief carved by simulated erosion, one quadtree level at a time.
 //!
-//! The mesh of the simulation stops at ~60 km. Below, every tile inherits the ground of its parent,
+//! The mesh of the simulation stops at ~10 km, or ~60 km for quick drafts. Below, every tile inherits the ground of its parent,
 //! gets some fresh roughness and goes through a few steps of erosion: water runs down to the
 //! steepest neighbors and gathers, rivers cut their bed in proportion to its flow, slopes too
 //! steep to hold crumble. Branching valleys, spurs and sharp divides emerge by themselves.
@@ -25,6 +25,10 @@ use world_sim::WorldSnapshot;
 /// First level with erosion (~5 km per pixel), and last one (~2.4 m).
 pub const FIRST_LEVEL: u8 = 3;
 pub const LAST_LEVEL: u8 = 14;
+/// Level at which `geology::crests` rise (~1.2 km per pixel): on wider pixels erosion would wear them all.
+pub const CREST_LEVEL: u8 = 5;
+/// How far up they stand between the slopes that rise from the rivers around, from the gentlest to the steepest.
+const CREST_SHARE: f32 = 0.45;
 const REACH: usize = 2;
 const FIRST_STEPS: usize = 34;
 const STEPS: usize = 7;
@@ -83,7 +87,7 @@ const SEAM: f64 = 0.004;
 pub struct Ground {
     /// Altitude without mountains (m).
     pub base_m: f32,
-    /// Relief raised by tectonics (m), only used at the first level.
+    /// Relief raised by tectonics (m) at the first level, height of crests at `CREST_LEVEL`, otherwise not used.
     pub uplift_m: f32,
     /// How rugged the region is, in `[0, 1]`.
     pub rugged: f32,
@@ -262,6 +266,12 @@ impl Terrain {
 
     pub fn bare(&self) -> Self {
         Self { volcanoes: self.volcanoes.clone(), cache: Mutex::default(), rills: Mutex::default(), id: self.id, table: RillTable::EMPTY, lender: std::sync::OnceLock::new() }
+    }
+    /// The same relief for the same world with later changes made by hand, which it does not depend on until rivers
+    /// follow them.
+    pub fn again(&self) -> Self {
+        let (cache, rills) = (self.cache.lock().unwrap(), self.rills.lock().unwrap());
+        Self { cache: Mutex::new(Cache { tick: cache.tick, fields: cache.fields.clone() }), rills: Mutex::new(rills.clone()), ..self.bare() }
     }
     pub(crate) fn known_rills(&self, key: (u32, u16)) -> Option<Arc<Rills>> {
         self.rills.lock().unwrap().get(&key).cloned()
@@ -654,7 +664,12 @@ pub(crate) fn start_at(g: &Ground, parent: Option<(Key, &Field)>, x: i32, y: i32
         let bed = 1.0 - 0.60 * smoothstep(40.0, 1200.0, q);
         // Faces of rock take the place of this roughness.
         let wild = g.wild();
-        relief = e.relief_m + (g.noise * amp * g.rugged * (1.0 - walls_at(up.level + 1) * wild) + grain) * bed;
+        let mut from_m = e.relief_m;
+        if up.level + 1 == CREST_LEVEL && g.uplift_m > 0.0 {
+            let crest_m = g.walls.floor_m + g.uplift_m.min(CREST_SHARE * (g.walls.ceil_m - g.walls.floor_m));
+            from_m = from_m.max(crest_m - g.base_m.max(0.0));
+        }
+        relief = from_m + (g.noise * amp * g.rugged * (1.0 - walls_at(up.level + 1) * wild) + grain) * bed;
         if up.level + 1 >= FACES_FROM && wild > 0.0 {
             // Large streams have cut through them.
             let share = wild * (1.0 - smoothstep(30.0, 300.0, q));

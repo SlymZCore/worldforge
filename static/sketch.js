@@ -3,29 +3,38 @@
 //   seen from outside, longitudes decrease to the right.
 // - The brush has the shape it leaves on the globe: a flat map stretches what lies near the poles, so it widens there.
 
-const SKETCH_W = 1024;
-const SKETCH_H = 512;
+const SKETCH_W = 4096;
+const SKETCH_H = 2048;
 // Letters of the zones, those of sketch.rs; the first one is the blank paper
 const ZONES = [
-  { letter: "w", color: [255, 255, 255], size: 800 },
-  { letter: "l", color: [104, 168, 76], size: 1500 },
-  { letter: "m", color: [138, 88, 44], size: 400 },
-  { letter: "a", color: [242, 142, 36], size: 1200 },
-  { letter: "t", color: [30, 58, 138], size: 250 },
+  { letter: "w", color: [255, 255, 255] },
+  { letter: "l", color: [104, 168, 76] },
+  { letter: "m", color: [138, 88, 44] },
+  { letter: "a", color: [242, 142, 36] },
+  { letter: "t", color: [30, 58, 138] },
 ];
 const SKETCH_KEY = "worldforge-sketch";
 const MAX_UNDO = 40;
+const MIN_BRUSH_KM = 20;
+const MAX_BRUSH_KM = 3000;
+const MAX_ZOOM = 16;
+const TRACE_PIXELS = 1.3e6; // size at which trace.js reads all images
 
 const sketch = {
   zones: new Uint8Array(SKETCH_W * SKETCH_H),
+  runs: `w${SKETCH_W * SKETCH_H}`, // the zones as text, but for the stroke being drawn
   zone: 1,
   tool: "brush",
+  size: 800, // of the brush, in km
+  view: { zoom: 1, x: 0, y: 0 }, // part of the map in sight: its top left corner, from 0 to 1
+  hand: false, // the space bar is down: the map is dragged instead of drawn on
   freedom: 0.25,
   undo: [],
   redo: [],
   loaded: false,
   world: "", // mark of the last world made from this drawing, or that it was taken from
-  stroke: null, // { before, last } or { lasso: [[x, y], ...] } while the button is down
+  ref: [0, 0], // how far the reference image is from the middle, in % of the map
+  stroke: null, // { last }, with { lasso: [[x, y], ...] }, { ref } or { pan } too, while the button is down
   cursor: null, // on the map, in pixels
   saveTimer: null,
 };
@@ -35,8 +44,11 @@ const sketchCanvas = document.getElementById("sketchCanvas");
 const sketchOverlay = document.getElementById("sketchOverlay");
 const sketchPaper = sketchCanvas.getContext("2d");
 const sketchImage = sketchPaper.createImageData(SKETCH_W, SKETCH_H);
+const sketchPixels = new Uint32Array(sketchImage.data.buffer);
+const zoneInks = new Uint32Array(new Uint8Array(ZONES.flatMap((z) => [...z.color, 255])).buffer);
 const sketchSize = document.getElementById("sketchSize");
 const sketchFreedom = document.getElementById("sketchFreedom");
+const sketchZoom = document.getElementById("sketchZoom");
 
 const sketchIsOpen = () => !sketchModal.classList.contains("hidden");
 
@@ -51,17 +63,32 @@ function encodeZones(zones) {
   return runs;
 }
 
-// Null if it is not a drawing of the size of ours.
+// Null if it is not a drawing. Those of another size, as older ones are, are brought to ours.
 function decodeZones(runs) {
-  const zones = new Uint8Array(SKETCH_W * SKETCH_H);
-  let k = 0;
-  for (const [, letter, count] of String(runs).matchAll(/([a-z])(\d+)/g)) {
-    const zone = ZONES.findIndex((z) => z.letter === letter);
-    if (zone < 0) return null;
-    zones.fill(zone, k, k + Number(count));
-    k += Number(count);
+  const text = String(runs);
+  const found = [];
+  const ends = [];
+  let end = 0;
+  for (let k = 0; k < text.length; ) {
+    const zone = ZONES.findIndex((z) => z.letter === text[k]);
+    const from = ++k;
+    while (text.charCodeAt(k) < 58) k++;
+    end += parseInt(text.slice(from, k), 10);
+    if (zone < 0 || !(end <= SKETCH_W * SKETCH_H)) return null;
+    found.push(zone);
+    ends.push(end);
   }
-  return k === zones.length ? zones : null;
+  const height = Math.sqrt(end / 2);
+  if (!height || !Number.isInteger(height)) return null;
+  const drawn = new Uint8Array(end);
+  found.forEach((zone, k) => drawn.fill(zone, ends[k - 1] ?? 0, ends[k]));
+  if (height === SKETCH_H) return drawn;
+  const zones = new Uint8Array(SKETCH_W * SKETCH_H);
+  for (let k = 0; k < zones.length; k++) {
+    const row = Math.floor((Math.floor(k / SKETCH_W) * height) / SKETCH_H);
+    zones[k] = drawn[row * 2 * height + Math.floor(((k % SKETCH_W) * height) / SKETCH_H)];
+  }
+  return zones;
 }
 
 // Tells drawings apart without keeping them twice.
@@ -72,16 +99,19 @@ function markOf(runs) {
 }
 
 // ---------------- Paper ----------------
-function showZones(from = 0, to = SKETCH_H) {
-  const data = sketchImage.data;
-  for (let k = from * SKETCH_W; k < to * SKETCH_W; k++) {
-    const [r, g, b] = ZONES[sketch.zones[k]].color;
-    data[4 * k] = r;
-    data[4 * k + 1] = g;
-    data[4 * k + 2] = b;
-    data[4 * k + 3] = 255;
+const wrapColumn = (x) => ((x % SKETCH_W) + SKETCH_W) % SKETCH_W;
+
+// Repaints a part of the map, which may stick out of its left & right edges.
+function showZones(left = 0, top = 0, right = SKETCH_W, bottom = SKETCH_H) {
+  const from = right - left < SKETCH_W ? wrapColumn(left) : 0;
+  const to = from + Math.min(SKETCH_W, right - left);
+  for (const [start, end] of [[from, Math.min(SKETCH_W, to)], [0, to - SKETCH_W]]) {
+    if (end <= start || bottom <= top) continue;
+    for (let row = top * SKETCH_W; row < bottom * SKETCH_W; row += SKETCH_W) {
+      for (let k = row + start; k < row + end; k++) sketchPixels[k] = zoneInks[sketch.zones[k]];
+    }
+    sketchPaper.putImageData(sketchImage, 0, 0, start, top, end - start, bottom - top);
   }
-  sketchPaper.putImageData(sketchImage, 0, 0, 0, from, SKETCH_W, to - from);
 }
 
 // Half-width, in pixels, of a disc of the globe where it crosses the row at `y`: negative outside of it.
@@ -93,39 +123,42 @@ function discHalfWidth(y, centerY, radius) {
   return c <= -1 ? SKETCH_W / 2 : (Math.acos(c) / (2 * Math.PI)) * SKETCH_W;
 }
 
-const brushRadius = () => Number(sketchSize.value) / 2 / (state.params ? state.params.planet.radius_km : 6371);
+const brushRadius = () => sketch.size / 2 / (state.params ? state.params.planet.radius_km : 6371);
 
+// Returns the part of the map it touches: left, top, right, bottom.
 function stamp(x, y, radius) {
   const reach = (radius / Math.PI) * SKETCH_H;
   const from = Math.max(0, Math.floor(y - reach));
   const to = Math.min(SKETCH_H, Math.ceil(y + reach) + 1);
+  // Smaller than a pixel, it still leaves a mark.
+  let [left, right] = [Math.floor(x), Math.floor(x) + 1];
+  sketch.zones[Math.floor(y) * SKETCH_W + wrapColumn(left)] = sketch.zone;
   for (let row = from; row < to; row++) {
     const half = discHalfWidth(row + 0.5, y, radius);
-    if (half < 0) continue;
     const start = Math.ceil(x - half - 0.5);
     const count = Math.min(SKETCH_W, Math.floor(x + half - 0.5) - start + 1);
-    for (let k = 0; k < count; k++) {
-      sketch.zones[row * SKETCH_W + ((((start + k) % SKETCH_W) + SKETCH_W) % SKETCH_W)] = sketch.zone;
-    }
+    if (half < 0 || count <= 0) continue;
+    const first = row * SKETCH_W;
+    const end = wrapColumn(start) + count;
+    sketch.zones.fill(sketch.zone, first + wrapColumn(start), first + Math.min(SKETCH_W, end));
+    if (end > SKETCH_W) sketch.zones.fill(sketch.zone, first, first + end - SKETCH_W);
+    left = Math.min(left, start);
+    right = Math.max(right, start + count);
   }
-  // Smaller than a pixel, it still leaves a mark.
-  sketch.zones[Math.min(SKETCH_H - 1, Math.floor(y)) * SKETCH_W + (((Math.floor(x) % SKETCH_W) + SKETCH_W) % SKETCH_W)] = sketch.zone;
-  return [from, to];
+  return [left, from, right, to];
 }
 
 function brushTo(x, y) {
   const radius = brushRadius();
   const [x0, y0] = sketch.stroke.last;
-  const length = Math.hypot(x - x0, y - y0) * (Math.PI / SKETCH_H);
-  const steps = Math.max(1, Math.min(600, Math.ceil(length / Math.max(radius / 4, 0.004))));
-  let [from, to] = [SKETCH_H, 0];
+  const steps = Math.max(1, Math.ceil(Math.hypot(x - x0, y - y0) / Math.max(0.5, (radius / Math.PI) * SKETCH_H / 5)));
+  const touched = [Infinity, Infinity, -Infinity, -Infinity];
   for (let k = 1; k <= steps; k++) {
-    const rows = stamp(x0 + ((x - x0) * k) / steps, y0 + ((y - y0) * k) / steps, radius);
-    from = Math.min(from, rows[0]);
-    to = Math.max(to, rows[1]);
+    const part = stamp(x0 + ((x - x0) * k) / steps, y0 + ((y - y0) * k) / steps, radius);
+    part.forEach((v, i) => { touched[i] = (i < 2 ? Math.min : Math.max)(touched[i], v); });
   }
   sketch.stroke.last = [x, y];
-  showZones(from, to);
+  showZones(...touched);
 }
 
 function lassoPath(ctx, points, shift) {
@@ -136,15 +169,78 @@ function lassoPath(ctx, points, shift) {
 
 function fillLasso(points) {
   if (points.length < 3) return;
-  const mask = new OffscreenCanvas(SKETCH_W, SKETCH_H).getContext("2d");
+  const [xs, ys] = [points.map((p) => p[0]), points.map((p) => p[1])];
+  const least = (values) => Math.floor(values.reduce((a, b) => Math.min(a, b)));
+  const most = (values) => Math.floor(values.reduce((a, b) => Math.max(a, b))) + 1;
+  const [left, top, right, bottom] = [least(xs), least(ys), most(xs), most(ys)];
+  const mask = new OffscreenCanvas(right - left, bottom - top).getContext("2d", { willReadFrequently: true });
+  mask.translate(-left, -top);
   mask.beginPath();
-  // What sticks out on one side comes back on the other.
-  for (const shift of [-SKETCH_W, 0, SKETCH_W]) lassoPath(mask, points, shift);
+  lassoPath(mask, points, 0);
   mask.fill();
-  const { data } = mask.getImageData(0, 0, SKETCH_W, SKETCH_H);
-  for (let k = 0; k < sketch.zones.length; k++) if (data[4 * k + 3] > 127) sketch.zones[k] = sketch.zone;
-  showZones();
+  const { data, width, height } = mask.getImageData(0, 0, right - left, bottom - top);
+  // What sticks out on one side comes back on the other.
+  for (let k = 0; k < width * height; k++) {
+    if (data[4 * k + 3] > 127) sketch.zones[(top + Math.floor(k / width)) * SKETCH_W + wrapColumn(left + (k % width))] = sketch.zone;
+  }
+  showZones(left, top, right, bottom);
 }
+
+// ---------------- Zoom ----------------
+// Shows the map `zoom` times larger, from a point of it on: it always fills its frame.
+function placeSheet(zoom, x, y) {
+  zoom = Math.max(1, Math.min(MAX_ZOOM, zoom));
+  [x, y] = [x, y].map((v) => Math.max(0, Math.min(1 - 1 / zoom, v)));
+  sketch.view = { zoom, x, y };
+  document.getElementById("sketchSheet").style.transform = `scale(${zoom}) translate(${-100 * x}%, ${-100 * y}%)`;
+  sketchZoom.textContent = `Zoom ${Math.round(zoom * 100)} %`;
+  sketchZoom.classList.toggle("hidden", zoom === 1);
+  refreshSketchOverlay();
+}
+sketchZoom.addEventListener("click", () => placeSheet(1, 0, 0));
+
+// The arrows move the map for as long as they are down, two at once for a diagonal.
+const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+const arrowsDown = new Set();
+function glideSheet(before) {
+  requestAnimationFrame((now) => {
+    if (!arrowsDown.size) return;
+    if (before && !sketch.stroke) {
+      const { zoom, x, y } = sketch.view;
+      const step = (0.7 * Math.min(50, now - before)) / 1000 / zoom; // 70 % of what is in sight per second
+      const [dx, dy] = [0, 1].map((k) => [...arrowsDown].reduce((sum, code) => sum + ARROWS[code][k], 0));
+      placeSheet(zoom, x + dx * step, y + dy * step);
+      // The brush stays under the mouse.
+      if (sketch.cursor) sketch.cursor = [sketch.cursor[0] + (sketch.view.x - x) * SKETCH_W, sketch.cursor[1] + (sketch.view.y - y) * SKETCH_H];
+    }
+    glideSheet(now);
+  });
+}
+
+// Notches of the wheel, up being positive. A touchpad gives small parts of them, but for a pinch, which comes as
+// whole notches that only `deltaY` tells apart.
+function wheelNotches(e) {
+  const pixels = Math.abs(e.deltaY) * [1, 33, 800][e.deltaMode];
+  return -Math.sign(e.deltaY) * Math.min(Math.abs(e.wheelDeltaY) / 120, pixels / 25, 3);
+}
+
+sketchModal.addEventListener("wheel", (e) => {
+  const onMap = e.target === sketchOverlay;
+  if (onMap || e.ctrlKey) e.preventDefault(); // with ctrl, the browser would zoom the whole page
+  if (!onMap) return;
+  sketch.cursor = sketchPoint(e);
+  if (e.ctrlKey) {
+    const { zoom, x, y } = sketch.view;
+    const next = Math.max(1, Math.min(MAX_ZOOM, zoom * 2 ** (wheelNotches(e) / 3)));
+    // The point under the cursor stays there.
+    const [u, v] = [sketch.cursor[0] / SKETCH_W, sketch.cursor[1] / SKETCH_H];
+    placeSheet(next, u - ((u - x) * zoom) / next, v - ((v - y) * zoom) / next);
+    sketch.cursor = sketchPoint(e);
+  } else if (sketch.tool === "brush") {
+    setBrush(sketch.size * 2 ** (wheelNotches(e) / 4));
+    if (sketch.stroke && !sketch.stroke.pan) brushTo(...sketch.cursor);
+  }
+}, { passive: false });
 
 // ---------------- Grid & cursor ----------------
 function drawSketchOverlay() {
@@ -157,7 +253,10 @@ function drawSketchOverlay() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, w, h);
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  const [width, height] = [box.width, box.height];
+  const { zoom, x: left, y: top } = sketch.view;
+  const [width, height] = [box.width * zoom, box.height * zoom]; // of the whole map
+  // Smaller than those of the screen, its pixels are averaged: some would be skipped.
+  sketchCanvas.style.imageRendering = width * ratio < SKETCH_W ? "" : "pixelated";
 
   // Dark on a light halo: readable on the paper as on the colors
   const line = (x0, y0, x1, y1, color, dash = []) => {
@@ -171,12 +270,12 @@ function drawSketchOverlay() {
       ctx.stroke();
     }
   };
-  const at = (latDeg) => Math.round((0.5 - latDeg / 180) * height) + 0.5;
+  const at = (latDeg) => Math.round((0.5 - latDeg / 180 - top) * height) + 0.5;
   for (let lon = 30; lon < 360; lon += 30) {
-    const x = Math.round((lon / 360) * width) + 0.5;
-    line(x, 0, x, height, "rgba(30,41,59,0.20)");
+    const x = Math.round((lon / 360 - left) * width) + 0.5;
+    line(x, 0, x, box.height, "rgba(30,41,59,0.20)");
   }
-  for (const lat of [-60, -30, 30, 60]) line(0, at(lat), width, at(lat), "rgba(30,41,59,0.20)");
+  for (const lat of [-60, -30, 30, 60]) line(0, at(lat), box.width, at(lat), "rgba(30,41,59,0.20)");
 
   const tilt = (axialTilt() * 180) / Math.PI;
   const circles = [[0, "Équateur", "rgba(190,24,60,0.75)", []]];
@@ -189,7 +288,7 @@ function drawSketchOverlay() {
   ctx.font = '600 11px "Segoe UI", system-ui, sans-serif';
   ctx.textBaseline = "middle";
   for (const [lat, name, color, dash] of circles) {
-    line(0, at(lat), width, at(lat), color, dash);
+    line(0, at(lat), box.width, at(lat), color, dash);
     ctx.setLineDash([]);
     ctx.fillStyle = "rgba(255,255,255,0.85)";
     ctx.fillRect(6, at(lat) - 8, ctx.measureText(name).width + 10, 16);
@@ -200,6 +299,7 @@ function drawSketchOverlay() {
   // From here on in pixels of the sketch
   ctx.setLineDash([]);
   ctx.save();
+  ctx.translate(-left * width, -top * height);
   ctx.scale(width / SKETCH_W, height / SKETCH_H);
   const pixel = SKETCH_W / width;
   const outline = (draw) => {
@@ -218,15 +318,15 @@ function drawSketchOverlay() {
     ctx.fillStyle = `rgba(${ZONES[sketch.zone].color.join(",")},0.45)`;
     ctx.fill();
     outline((shift) => lassoPath(ctx, points, shift));
-  } else if (sketch.cursor && sketch.tool === "brush") {
+  } else if (sketch.cursor && sketch.tool === "brush" && !sketchRuler.on && !sketch.hand && !sketch.stroke?.pan) {
     const [x, y] = sketch.cursor;
     const radius = brushRadius();
     const reach = (radius / Math.PI) * SKETCH_H;
-    const [top, bottom] = [Math.max(0, y - reach), Math.min(SKETCH_H, y + reach)];
+    const [from, to] = [Math.max(0, y - reach), Math.min(SKETCH_H, y + reach)];
     const sides = [];
     for (let k = 0; k <= 64; k++) {
       // Closer together where the outline turns
-      const row = top + (bottom - top) * (0.5 - 0.5 * Math.cos((Math.PI * k) / 64));
+      const row = from + (to - from) * (0.5 - 0.5 * Math.cos((Math.PI * k) / 64));
       sides.push([row, Math.max(0, discHalfWidth(row, y, radius))]);
     }
     outline((shift) => {
@@ -259,21 +359,25 @@ function refreshSketchControls() {
     b.classList.toggle("active", sketch.tool === b.dataset.tool);
     b.setAttribute("aria-pressed", sketch.tool === b.dataset.tool);
   }
-  sketchSize.value = ZONES[sketch.zone].size;
+  // Even steps of the slider multiply the size.
+  sketchSize.value = Math.log(sketch.size / MIN_BRUSH_KM) / Math.log(MAX_BRUSH_KM / MIN_BRUSH_KM);
   sketchSize.disabled = sketch.tool !== "brush";
-  document.getElementById("sketchSizeVal").textContent = `${Number(sketchSize.value).toLocaleString("fr-FR")} km`;
+  const size = `${Number(sketch.size.toPrecision(2)).toLocaleString("fr-FR")} km`;
+  sketchSize.setAttribute("aria-valuetext", size);
+  document.getElementById("sketchSizeVal").textContent = size;
+  sketchOverlay.style.cursor = sketch.stroke?.pan ? "grabbing" : sketch.hand ? "grab" : sketchRuler.on ? "crosshair" : sketch.tool === "ref" ? "move" : "";
   sketchFreedom.value = sketch.freedom;
   document.getElementById("btnSketchUndo").disabled = !sketch.undo.length;
   document.getElementById("btnSketchRedo").disabled = !sketch.redo.length;
-  document.getElementById("btnSketchClear").disabled = !sketch.zones.some((z) => z !== 0);
+  document.getElementById("btnSketchClear").disabled = !/[^w\d]/.test(sketch.runs);
   const go = document.getElementById("btnSketchGenerate");
-  go.disabled = !sketch.zones.some((z) => z >= 1 && z <= 3);
+  go.disabled = !/[lma]/.test(sketch.runs);
   go.title = go.disabled ? "Dessine d'abord une terre, des montagnes ou un archipel" : "";
 }
 
 function saveDraft() {
   clearTimeout(sketch.saveTimer);
-  const draft = { freedom: sketch.freedom, world: sketch.world, runs: encodeZones(sketch.zones) };
+  const draft = { size: sketch.size, freedom: sketch.freedom, world: sketch.world, runs: sketch.runs };
   try { localStorage.setItem(SKETCH_KEY, JSON.stringify(draft)); } catch { /* private browsing, or no room left */ }
 }
 
@@ -285,25 +389,28 @@ function sketchChanged() {
 }
 
 // ---------------- Changes that can be undone ----------------
-function remember(before) {
-  if (before.every((z, k) => z === sketch.zones[k])) return;
-  sketch.undo.push(before);
+// Makes one step of what has changed since the last one.
+function remember() {
+  const runs = encodeZones(sketch.zones);
+  if (runs === sketch.runs) return;
+  sketch.undo.push(sketch.runs);
   if (sketch.undo.length > MAX_UNDO) sketch.undo.shift();
   sketch.redo = [];
+  sketch.runs = runs;
 }
 
 function replaceZones(zones) {
-  const before = sketch.zones;
   sketch.zones = zones;
-  remember(before);
+  remember();
   showZones();
   sketchChanged();
 }
 
 function stepBack(from, to) {
   if (sketch.stroke || !from.length) return;
-  to.push(sketch.zones);
-  sketch.zones = from.pop();
+  to.push(sketch.runs);
+  sketch.runs = from.pop();
+  sketch.zones = decodeZones(sketch.runs);
   showZones();
   sketchChanged();
 }
@@ -315,34 +422,52 @@ const redoSketch = () => stepBack(sketch.redo, sketch.undo);
 // Left & right of the map, positions go on: the planet is round.
 function sketchPoint(e) {
   const box = sketchOverlay.getBoundingClientRect();
-  const y = ((e.clientY - box.top) / box.height) * SKETCH_H;
-  return [((e.clientX - box.left) / box.width) * SKETCH_W, Math.max(0, Math.min(SKETCH_H - 0.01, y))];
+  const { zoom, x, y } = sketch.view;
+  const row = (y + (e.clientY - box.top) / box.height / zoom) * SKETCH_H;
+  return [(x + (e.clientX - box.left) / box.width / zoom) * SKETCH_W, Math.max(0, Math.min(SKETCH_H - 0.01, row))];
 }
 
 sketchOverlay.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0 || sketch.stroke) return;
+  const pan = e.button === 1 || (e.button === 0 && sketch.hand);
+  if ((e.button !== 0 && !pan) || sketch.stroke) return;
   sketchOverlay.setPointerCapture(e.pointerId);
   const at = sketchPoint(e);
   sketch.cursor = at;
-  sketch.stroke = { before: sketch.zones.slice(), last: at };
-  if (sketch.tool === "lasso") sketch.stroke.lasso = [at];
+  sketch.stroke = { last: at };
+  if (pan) {
+    sketch.stroke.pan = [e.clientX, e.clientY];
+    refreshSketchControls();
+  } else if (sketch.tool === "lasso") sketch.stroke.lasso = [at];
+  else if (sketch.tool === "ref") sketch.stroke.ref = sketch.ref;
   else brushTo(...at);
   refreshSketchOverlay();
 });
+// The middle button would scroll the page by itself.
+sketchOverlay.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
 
 sketchOverlay.addEventListener("pointermove", (e) => {
+  if (sketch.stroke?.pan) {
+    const [x0, y0] = sketch.stroke.pan;
+    const { zoom, x, y } = sketch.view;
+    const box = sketchOverlay.getBoundingClientRect();
+    placeSheet(zoom, x - (e.clientX - x0) / box.width / zoom, y - (e.clientY - y0) / box.height / zoom);
+    sketch.stroke.pan = [e.clientX, e.clientY];
+  }
   sketch.cursor = sketchPoint(e);
   if (sketch.stroke?.lasso) sketch.stroke.lasso.push(sketch.cursor);
-  else if (sketch.stroke) brushTo(...sketch.cursor);
+  else if (sketch.stroke?.ref) {
+    const { ref, last } = sketch.stroke;
+    placeRef(ref[0] + ((sketch.cursor[0] - last[0]) / SKETCH_W) * 100, ref[1] + ((sketch.cursor[1] - last[1]) / SKETCH_H) * 100);
+  } else if (sketch.stroke && !sketch.stroke.pan) brushTo(...sketch.cursor);
   refreshSketchOverlay();
 });
 
 function endStroke() {
   if (!sketch.stroke) return;
-  const { before, lasso } = sketch.stroke;
+  const { lasso } = sketch.stroke;
   sketch.stroke = null;
   if (lasso) fillLasso(lasso);
-  remember(before);
+  remember();
   sketchChanged();
 }
 sketchOverlay.addEventListener("pointerup", endStroke);
@@ -363,6 +488,8 @@ function loadDraft() {
   const zones = draft && decodeZones(draft.runs);
   if (!zones) return;
   sketch.zones = zones;
+  sketch.runs = encodeZones(zones);
+  if (draft.size >= MIN_BRUSH_KM && draft.size <= MAX_BRUSH_KM) sketch.size = draft.size;
   if (draft.freedom >= 0 && draft.freedom <= 1) sketch.freedom = draft.freedom;
   sketch.world = String(draft.world ?? "");
 }
@@ -390,6 +517,8 @@ function closeSketch() {
   endStroke();
   saveDraft();
   sketch.cursor = null;
+  sketch.hand = false;
+  arrowsDown.clear();
   sketchModal.classList.add("hidden");
 }
 
@@ -401,9 +530,30 @@ window.addEventListener("keydown", (e) => {
   if (key === "escape") closeSketch();
   else if ((e.ctrlKey || e.metaKey) && key === "z") (e.shiftKey ? redoSketch : undoSketch)();
   else if ((e.ctrlKey || e.metaKey) && key === "y") redoSketch();
-  else return;
+  // Away from the map, the space bar still presses the buttons.
+  else if (key === " " && sketch.cursor) holdSheet(true);
+  // Nor do the arrows leave a slider being set.
+  else if (ARROWS[e.code] && !e.ctrlKey && !e.altKey && !e.metaKey && (sketch.cursor || e.target.type !== "range")) {
+    if (!arrowsDown.size) glideSheet();
+    arrowsDown.add(e.code);
+  } else return;
   e.preventDefault();
 }, true);
+
+function holdSheet(hand) {
+  if (sketch.hand === hand) return;
+  sketch.hand = hand;
+  refreshSketchControls();
+  refreshSketchOverlay();
+}
+window.addEventListener("keyup", (e) => {
+  arrowsDown.delete(e.code);
+  if (e.key === " ") holdSheet(false);
+});
+window.addEventListener("blur", () => {
+  arrowsDown.clear();
+  holdSheet(false);
+});
 
 document.getElementById("btnSketch").addEventListener("click", openSketch);
 document.getElementById("btnEditSketch").addEventListener("click", openSketch);
@@ -415,6 +565,7 @@ for (const b of document.querySelectorAll("[data-zone]")) {
   b.querySelector("i").style.background = `rgb(${ZONES[zone].color.join(",")})`;
   b.addEventListener("click", () => {
     sketch.zone = zone;
+    if (sketch.tool === "ref") sketch.tool = "brush"; // a color is chosen to paint, not to move the image
     refreshSketchControls();
   });
 }
@@ -424,11 +575,11 @@ for (const b of document.querySelectorAll("[data-tool]")) {
     refreshSketchControls();
   });
 }
-// Each color keeps its own size: a chain is thinner than a continent.
-sketchSize.addEventListener("input", () => {
-  ZONES[sketch.zone].size = Number(sketchSize.value);
-  refreshSketchControls();
-});
+function setBrush(km) {
+  sketch.size = Math.max(MIN_BRUSH_KM, Math.min(MAX_BRUSH_KM, km));
+  sketchChanged();
+}
+sketchSize.addEventListener("input", () => setBrush(MIN_BRUSH_KM * (MAX_BRUSH_KM / MIN_BRUSH_KM) ** sketchSize.value));
 sketchFreedom.addEventListener("input", () => {
   sketch.freedom = Number(sketchFreedom.value);
   sketchChanged();
@@ -454,11 +605,106 @@ document.getElementById("btnSketchWorld").addEventListener("click", async (e) =>
   }
 });
 
+// ---------------- Reference image ----------------
+// shortcut: forgotten when the page reloads, being too big for localStorage; keep it in IndexedDB if that is missed.
+const sketchRef = document.getElementById("sketchRef");
+const sketchRefFile = document.getElementById("sketchRefFile");
+const sketchRefSize = document.getElementById("sketchRefSize");
+const sketchRefOpacity = document.getElementById("sketchRefOpacity");
+
+const showRefOpacity = () => { sketchRef.style.opacity = sketchRefOpacity.value; };
+sketchRefOpacity.addEventListener("input", showRefOpacity);
+
+function placeRef(...at) {
+  const scale = 2 ** sketchRefSize.value;
+  const aspect = sketchRef.naturalWidth / sketchRef.naturalHeight || 2;
+  // So that it cannot get lost, its middle stays on the map; once larger than the map, it may go until its edge is at the middle.
+  const reach = [aspect / 2, 2 / aspect].map((share) => 50 * Math.max(1, scale * Math.min(1, share)));
+  sketch.ref = at.map((v, k) => Math.max(-reach[k], Math.min(reach[k], v)));
+  sketchRef.style.translate = `${sketch.ref[0]}% ${sketch.ref[1]}%`;
+  sketchRef.style.scale = scale;
+}
+sketchRefSize.addEventListener("input", () => placeRef(...sketch.ref));
+
+document.getElementById("btnSketchRef").addEventListener("click", () => sketchRefFile.click());
+sketchRefFile.addEventListener("change", async () => {
+  const [file] = sketchRefFile.files;
+  sketchRefFile.value = ""; // so that the same file can be chosen again
+  if (!file) return;
+  const image = new Image();
+  image.src = URL.createObjectURL(file);
+  try {
+    await image.decode();
+  } catch {
+    URL.revokeObjectURL(image.src);
+    alert(`« ${file.name} » n'est pas une image lisible.`);
+    return;
+  }
+  URL.revokeObjectURL(sketchRef.src);
+  sketchRef.src = image.src;
+  sketchRefSize.value = 0;
+  placeRef(0, 0);
+  showRefOpacity();
+  for (const el of [sketchRef, document.getElementById("sketchRefTools")]) el.classList.remove("hidden");
+});
+
+// Draws by itself what trace.js recognizes on the part of the image that is on the map.
+async function traceRef(picture, width, height) {
+  const worker = new Worker("/trace.js");
+  try {
+    return await new Promise((done, fail) => {
+      worker.onmessage = (e) => done(e.data);
+      worker.onerror = () => fail(new Error("La lecture de l'image a échoué."));
+      worker.postMessage({ picture, width, height }, [picture.data.buffer]);
+    });
+  } finally {
+    worker.terminate();
+  }
+}
+
+document.getElementById("btnSketchTrace").addEventListener("click", async (e) => {
+  const button = e.currentTarget;
+  const text = button.textContent;
+  button.disabled = true;
+  button.textContent = "Lecture de l'image…";
+  try {
+    const [w, h] = [sketchRef.naturalWidth, sketchRef.naturalHeight];
+    const fit = Math.min(SKETCH_W / w, SKETCH_H / h) * 2 ** sketchRefSize.value;
+    const [x, y] = [(0.5 + sketch.ref[0] / 100) * SKETCH_W - (w * fit) / 2, (0.5 + sketch.ref[1] / 100) * SKETCH_H - (h * fit) / 2];
+    const [left, top] = [Math.max(0, Math.round(x)), Math.max(0, Math.round(y))];
+    const width = Math.min(SKETCH_W, Math.round(x + w * fit)) - left;
+    const height = Math.min(SKETCH_H, Math.round(y + h * fit)) - top;
+    const scale = Math.min(2 / fit, Math.sqrt(TRACE_PIXELS / (width * height))); // a small image would only get blurred
+    const paper = new OffscreenCanvas(Math.round(width * scale), Math.round(height * scale)).getContext("2d");
+    paper.imageSmoothingQuality = "high";
+    paper.drawImage(sketchRef, (x - left) * scale, (y - top) * scale, w * fit * scale, h * fit * scale);
+    const found = await traceRef(paper.getImageData(0, 0, paper.canvas.width, paper.canvas.height), width, height);
+    if (!found) throw new Error("Aucune carte reconnue : il faut une image où la mer et les terres se distinguent par leur couleur, ou par des contours fermés.");
+    endStroke();
+    const zones = sketch.zones.slice();
+    for (let k = 0, row = top * SKETCH_W + left; k < found.length; row += SKETCH_W) {
+      for (let x = 0; x < width; x++, k++) if (found[k] < ZONES.length) zones[row + x] = found[k]; // else outside of the map
+    }
+    replaceZones(zones);
+    // The drawing takes the place of the image, which the slider brings back.
+    sketchRefOpacity.value = 0;
+    showRefOpacity();
+    if (sketch.tool === "ref") sketch.tool = "brush";
+    refreshSketchControls();
+  } catch (error) {
+    alert(`Impossible de dessiner d'après cette image :\n\n${error.message}`);
+  } finally {
+    button.disabled = false;
+    button.textContent = text;
+  }
+});
+
 // ---------------- The world made from it ----------------
 document.getElementById("btnSketchGenerate").addEventListener("click", async () => {
   const before = state.params;
-  const runs = encodeZones(sketch.zones);
-  const params = structuredClone(before);
+  if (!dropEdits()) return;
+  const { runs } = sketch;
+  const params = structuredClone(state.params);
   params.sketch = { width: SKETCH_W, height: SKETCH_H, freedom: sketch.freedom, runs };
   const world = sketch.world;
   closeSketch();
@@ -482,6 +728,7 @@ document.getElementById("btnSketchGenerate").addEventListener("click", async () 
 });
 
 document.getElementById("btnDropSketch").addEventListener("click", () => {
+  if (!dropEdits()) return;
   clearTimeout(state.debounceTimer);
   stopTimelinePlayback();
   state.params = structuredClone(state.params);

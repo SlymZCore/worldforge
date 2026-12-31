@@ -26,6 +26,10 @@ static EMBEDDED: &[(&str, &[u8])] = embedded![
     "air.js",
     "clouds.js",
     "sketch.js",
+    "trace.js",
+    "saves.js",
+    "brush.js",
+    "ruler.js",
     "favicon.ico",
 ];
 

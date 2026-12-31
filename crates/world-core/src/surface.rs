@@ -463,6 +463,59 @@ impl PartialOrd for Permafrost {
     }
 }
 
+/// Climate in which a biome feels at home.
+#[derive(Clone, Copy, Debug)]
+pub struct Home {
+    pub temp_c: f32,
+    pub rain_mm: f32,
+    pub cycle: YearCycle,
+}
+
+impl Home {
+    /// Index of moisture that gives this rain, see `state::precipitation_mm`.
+    pub fn moisture(&self) -> f32 {
+        (self.rain_mm / 3600.0).powf(1.0 / 1.9)
+    }
+}
+
+impl Biome {
+    /// Those that the user may paint. The page knows them by the names of the variants.
+    pub const PAINTED: [Self; 12] = [
+        Self::PolarIce, Self::Tundra, Self::BorealForest, Self::TemperateForest, Self::TemperateGrassland, Self::ColdDesert,
+        Self::Mediterranean, Self::SubtropicalDesert, Self::XericShrubland, Self::Savanna, Self::TropicalSeasonalForest, Self::TropicalRainforest,
+    ];
+
+    /// A climate that makes this biome on even ground, in either hemisphere. None for those of the sea & of heights.
+    pub fn home(self, north: bool) -> Option<Home> {
+        const EVEN: [f32; 6] = [1.0 / 12.0; 6];
+        // From the heart of winter to that of summer
+        const WET_WINTER: [f32; 6] = [0.14, 0.14, 0.12, 0.05, 0.03, 0.02];
+        const WET_SUMMER: [f32; 6] = [0.01, 0.01, 0.02, 0.12, 0.16, 0.18];
+        const SHORT_DROUGHT: [f32; 6] = [0.015, 0.02, 0.045, 0.12, 0.14, 0.16];
+        let (temp_c, rain_mm, swing_c, mut rain) = match self {
+            Self::PolarIce => (-18.0, 400.0, 12.0, EVEN),
+            Self::Tundra => (-7.0, 350.0, 13.0, EVEN),
+            Self::BorealForest => (0.0, 550.0, 16.0, EVEN),
+            Self::TemperateForest => (10.0, 900.0, 9.0, EVEN),
+            Self::TemperateGrassland => (9.0, 260.0, 14.0, EVEN),
+            Self::ColdDesert => (8.0, 90.0, 14.0, EVEN),
+            Self::Mediterranean => (15.5, 650.0, 8.5, WET_WINTER),
+            Self::SubtropicalDesert => (26.0, 40.0, 7.0, EVEN),
+            Self::XericShrubland => (22.0, 420.0, 6.0, EVEN),
+            Self::Savanna => (25.0, 950.0, 3.0, WET_SUMMER),
+            Self::TropicalSeasonalForest => (26.0, 1600.0, 2.0, SHORT_DROUGHT),
+            Self::TropicalRainforest => (26.5, 2800.0, 1.0, EVEN),
+            _ => return None,
+        };
+        let mut warmth_c = YearCycle::PHASES.map(|p| p * swing_c);
+        if !north {
+            rain.reverse();
+            warmth_c.reverse();
+        }
+        Some(Home { temp_c, rain_mm, cycle: YearCycle { warmth_c, rain } })
+    }
+}
+
 /// How well corals would grow in shallow water, in `[0, 1]`: they want 18 to ~32 deg C all year
 /// round, clear water and no cold upwelling.
 pub fn reef_suitability(coldest_c: f32, warmest_c: f32, sediment_mg_l: f32, upwelling: f32) -> f32 {
@@ -512,6 +565,18 @@ mod tests {
     }
 
     /// Rounded climate normals of real places
+    #[test]
+    fn biomes_are_at_home_in_their_climate() {
+        for biome in Biome::PAINTED {
+            for north in [true, false] {
+                let h = biome.home(north).unwrap();
+                let site = Site { elev_m: 200.0, temp_c: h.temp_c, rain_mm: h.rain_mm, cycle: h.cycle, slope: 0.0, alpine: 0.0, alluvium: 0.0, delta: 0.0, salt: 0.0, sand: 0.0, lava: 0.0, ash: 0.0 };
+                assert_eq!(site.surface().biome, biome);
+                assert!((crate::state::precipitation_mm(h.moisture()) - h.rain_mm).abs() < 0.01 * h.rain_mm);
+            }
+        }
+    }
+
     #[test]
     fn real_places_get_their_climate_and_biome() {
         let cases = [

@@ -1,3 +1,4 @@
+pub mod hand;
 pub mod math;
 pub mod noise;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -11,6 +12,7 @@ pub mod state;
 pub mod stratigraphy;
 pub mod surface;
 
+pub use hand::{Hand, Stroke, Tool, Touch};
 pub use math::Vec3;
 pub use params::{AtmosphereParams, PresetInfo, WorldParams};
 pub use rock::{Rock, RockFamily, RockTables, Suite, SUITES};

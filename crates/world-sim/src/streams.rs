@@ -1,6 +1,6 @@
 //! Brooks & small rivers inside one cell of the simulation.
 //!
-//! A cell spans ~60 km and is by construction the catchment of the reaches that cross it. Its own
+//! A cell spans ~60 km (or ~10 km, with springs half as far apart) and is by construction the catchment of the reaches that cross it. Its own
 //! runoff has to reach them through a tree of streams: springs are scattered every ~10 km, and the
 //! tree grows from the banks of the main river up to them. Flows add up at every confluence, so
 //! that width, valley & slope follow the same laws as for large rivers, from a brook of 1 or 2 m
@@ -10,14 +10,16 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use crate::refine::BROAD_RAD;
 use crate::rivers::calm_rad;
 use world_core::math::Vec3;
 
 /// Mean distance between springs, in cells.
 pub(crate) const SPACING: f32 = 0.165;
-/// Half-size of the square covered by the index of a tree, in cells, and squares along its side.
+/// Half-size of the square covered by the index of a tree, in cells, and squares along its side: fewer on fine cells,
+/// where a few long streams pass near every square.
 const EXTENT: f32 = 1.05;
-const BINS: usize = 20;
+const BINS: (usize, usize) = (20, 8);
 /// How far below the water that it joins the ground of a rill, or that of a brook, may lie (m).
 const MAX_CUT_M: (f32, f32) = (8.0, 40.0);
 /// Cosine of the angle at which streams meet, ideally (~60 degrees) & at least (~45 degrees).
@@ -47,8 +49,9 @@ pub(crate) struct Point {
     pub size: f32,
     pub bed_m: f32,
     pub phase: f32,
-    /// See `Station::loose` in `rivers`.
+    /// See `Station` in `rivers`.
     pub loose: f32,
+    pub lift_m: f32,
 }
 
 /// Segments of a course, laid out so that the distance to all of them is worked out at once. The last ones may
@@ -120,6 +123,8 @@ pub(crate) struct Tree {
     east: Vec3,
     north: Vec3,
     inv_cell: f32,
+    /// Squares of the index along a side
+    bins: usize,
     /// Streams near square `b` are `near[offsets[b]..offsets[b + 1]]`.
     offsets: Vec<u32>,
     near: Vec<u16>,
@@ -256,6 +261,7 @@ impl Stream {
             bed_m: mix(a.bed_m, b.bed_m, f),
             phase: mix(a.phase, b.phase, f),
             loose: mix(a.loose, b.loose, f),
+            lift_m: 0.0,
         };
         (at, (b.pos - a.pos).normalize())
     }
@@ -269,8 +275,8 @@ fn locate(t: f32) -> (usize, f32) {
 
 /// Square of the index that holds a coordinate within `EXTENT`.
 #[inline(always)]
-fn bin(v: f32) -> usize {
-    (((v + EXTENT) * (BINS as f32 / (2.0 * EXTENT))) as usize).min(BINS - 1)
+fn bin(v: f32, bins: usize) -> usize {
+    (((v + EXTENT) * (bins as f32 / (2.0 * EXTENT))) as usize).min(bins - 1)
 }
 
 impl Tree {
@@ -278,7 +284,7 @@ impl Tree {
     #[cfg(feature = "kernel")]
     pub const fn none() -> Self {
         let o = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-        Self { streams: Vec::new(), lines: Vec::new(), center: o, east: o, north: o, inv_cell: 0.0, offsets: Vec::new(), near: Vec::new(), springs: Vec::new(), share: 0.0, close_offsets: Vec::new(), close: Vec::new() }
+        Self { streams: Vec::new(), lines: Vec::new(), center: o, east: o, north: o, inv_cell: 0.0, bins: 0, offsets: Vec::new(), near: Vec::new(), springs: Vec::new(), share: 0.0, close_offsets: Vec::new(), close: Vec::new() }
     }
 
     pub fn grow(soil: &Soil) -> Self {
@@ -289,7 +295,7 @@ impl Tree {
         let inv_cell = 1.0 / soil.cell_rad;
         let flat = |p: Vec3| ((p - soil.center).dot(east) * inv_cell, (p - soil.center).dot(north) * inv_cell);
         let lift = |(x, y): P2| (soil.center + east * (x * soil.cell_rad) + north * (y * soil.cell_rad)).normalize();
-        let mut tree = Self { center: soil.center, east, north, inv_cell, ..Self::default() };
+        let mut tree = Self { center: soil.center, east, north, inv_cell, bins: if soil.cell_rad < BROAD_RAD { BINS.1 } else { BINS.0 }, ..Self::default() };
         if soil.banks.is_empty() || soil.runoff <= 0.0 {
             return tree;
         }
@@ -508,6 +514,7 @@ impl Tree {
                         bed_m: if k > 0 && k < POINTS - 1 { above } else { straight },
                         phase: halfway(a_phase, knee[1], end_phase),
                         loose: 1.0,
+                        lift_m: 0.0,
                     }
                 })
             };
@@ -528,7 +535,7 @@ impl Tree {
                         above = if k < POINTS - 1 { ground_at(line[k], end_bed, above, straight) } else { end_bed };
                         phase -= (soil.turns)((line[k].0 - line[k - 1].0).hypot(line[k].1 - line[k - 1].1) * soil.cell_rad, end_size);
                     }
-                    Point { pos: lift(line[k]), size: mix(a_size, end_size, t), bed_m: above, phase, loose: if k == POINTS - 1 { 0.0 } else { 1.0 } }
+                    Point { pos: lift(line[k]), size: mix(a_size, end_size, t), bed_m: above, phase, loose: if k == POINTS - 1 { 0.0 } else { 1.0 }, lift_m: 0.0 }
                 })
             };
             let knee = [bed[n], phase[n]];
@@ -639,7 +646,7 @@ impl Tree {
             let (i, f) = locate(end * n as f32 / last);
             let (a, b) = (&own[i], &own[i + 1]);
             above = if n == POINTS - 1 { end_m } else { mix(a.bed_m, b.bed_m, f).clamp(end_m, above) };
-            Point { pos: (a.pos + (b.pos - a.pos) * f).normalize(), size: mix(a.size, b.size, f), bed_m: above, phase: mix(a.phase, b.phase, f), loose: if n == POINTS - 1 { 0.0 } else { 1.0 } }
+            Point { pos: (a.pos + (b.pos - a.pos) * f).normalize(), size: mix(a.size, b.size, f), bed_m: above, phase: mix(a.phase, b.phase, f), loose: if n == POINTS - 1 { 0.0 } else { 1.0 }, lift_m: 0.0 }
         });
     }
 
@@ -656,11 +663,12 @@ impl Tree {
     /// Lists the streams within `reach` (in cells) of each square.
     fn index(&mut self, reach: f32) {
         self.lines = self.streams.iter().map(|s| Segments::new(&s.points.map(|p| p.pos), 1e-24)).collect();
-        let side = 2.0 * EXTENT / BINS as f32;
-        let mut bins: Vec<Vec<u16>> = vec![Vec::new(); BINS * BINS];
+        let n = self.bins;
+        let side = 2.0 * EXTENT / n as f32;
+        let mut bins: Vec<Vec<u16>> = vec![Vec::new(); n * n];
         for (k, s) in self.streams.iter().enumerate() {
             let pts = s.points.map(|p| self.flat(p.pos));
-            let bin = |v: f32| (((v + EXTENT) / side).floor() as i32).clamp(0, BINS as i32 - 1);
+            let bin = |v: f32| (((v + EXTENT) / side).floor() as i32).clamp(0, n as i32 - 1);
             let range = |f: fn(&P2) -> f32| {
                 let lo = pts.iter().map(f).fold(f32::MAX, f32::min) - reach;
                 let hi = pts.iter().map(f).fold(f32::MIN, f32::max) + reach;
@@ -668,7 +676,7 @@ impl Tree {
             };
             for y in range(|p| p.1) {
                 for x in range(|p| p.0) {
-                    bins[y as usize * BINS + x as usize].push(k as u16);
+                    bins[y as usize * n + x as usize].push(k as u16);
                 }
             }
         }
@@ -682,14 +690,15 @@ impl Tree {
     /// Lists, for each square, the springs that `owner` & `springs_near` could find from it, up to
     /// `reach` (in radians).
     pub fn index_springs(&mut self, reach: f32) {
-        let side = 2.0 * EXTENT / BINS as f32;
+        let bins = self.bins;
+        let side = 2.0 * EXTENT / bins as f32;
         // A spring is found from `p` only if it is at most twice `reach` further than the closest
         // one, and both distances change by half a diagonal at most within the square.
         let slack = 1.01 * (side * std::f32::consts::SQRT_2 + 2.0 * reach * self.inv_cell);
         self.close_offsets.push(0);
-        for b in 0..BINS * BINS {
+        for b in 0..bins * bins {
             let mid = |k: usize| (k as f32 + 0.5) * side - EXTENT;
-            let (x, y) = (mid(b % BINS), mid(b / BINS));
+            let (x, y) = (mid(b % bins), mid(b / bins));
             let away = |s: &P2| (s.0 - x).hypot(s.1 - y);
             let nearest = self.springs.iter().map(away).fold(f32::MAX, f32::min);
             self.close.extend((0..self.springs.len()).filter(|&k| away(&self.springs[k]) <= nearest + slack).map(|k| k as u16));
@@ -703,7 +712,7 @@ impl Tree {
         if self.close_offsets.is_empty() || x.abs() >= EXTENT || y.abs() >= EXTENT {
             return (0..self.springs.len()).for_each(f);
         }
-        let b = bin(y) * BINS + bin(x);
+        let b = bin(y, self.bins) * self.bins + bin(x, self.bins);
         for &k in &self.close[self.close_offsets[b] as usize..self.close_offsets[b + 1] as usize] {
             f(k as usize);
         }
@@ -753,7 +762,7 @@ impl Tree {
         let (x, y) = self.flat(p);
         let inside = !self.offsets.is_empty() && x.abs() < EXTENT && y.abs() < EXTENT;
         let range = if inside {
-            let b = bin(y) * BINS + bin(x);
+            let b = bin(y, self.bins) * self.bins + bin(x, self.bins);
             self.offsets[b] as usize..self.offsets[b + 1] as usize
         } else {
             0..0

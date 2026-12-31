@@ -102,7 +102,8 @@ pub struct TectonicState {
     /// Everything plumes have built so far, wherever plates carried it.
     pub plume_volcanoes: Vec<PlumeVolcano>,
     /// Distance to the drawn coast that the crust of each cell comes from, positive on land, in km on a planet of
-    /// the size of the Earth; 0 where land & sea are free to change. Empty unless the world follows a sketch.
+    /// the size of the Earth; 0 where land & sea are free to change. Just below 0, a shoal that bears islets. Empty
+    /// unless the world follows a sketch.
     pub shore_km: Vec<f32>,
     /// Local plate tangent velocity vector on the unit sphere.
     pub plate_velocity: Vec<Vec3>,

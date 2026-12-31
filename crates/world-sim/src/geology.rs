@@ -1,5 +1,6 @@
 //! Rocks of each cell: plate tectonics decides which pile of rocks lies under a region.
 
+use crate::refine::BROAD_RAD;
 use rayon::prelude::*;
 use world_core::math::{smoothstep, Vec3};
 use world_core::noise::Noise3D;
@@ -24,6 +25,9 @@ fn pick(mesh: &SphereMesh, noise: &Noise3D, tec: &TectonicState, raw: &Elevation
     // Three independent fields in about [-1, 1]: provinces are 1000 to 2000 km wide.
     let field = |o: Vec3, f: f32| (noise.fbm(p + o, 3, f, 2.1, 0.5) * 2.6).clamp(-1.0, 1.0);
     let (a, b, c) = (field(Vec3::new(2.3, 9.1, 4.7), 4.0), field(Vec3::new(7.9, 1.2, 8.8), 4.6), field(Vec3::new(5.1, 6.6, 0.4), 9.0));
+    // Fine cells show how ragged the limits of provinces are.
+    let ragged = |o: Vec3| if mesh.avg_edge_rad < BROAD_RAD { noise.fbm(p + o, 4, 36.0, 2.1, 0.6) } else { 0.0 };
+    let (a, b, c) = (a + 0.7 * ragged(Vec3::new(1.4, 3.9, 7.2)), b + 0.7 * ragged(Vec3::new(8.6, 5.5, 2.7)), c + 0.7 * ragged(Vec3::new(4.1, 0.8, 9.3)));
     let (h, border) = (raw.elevation_m[i], tec.boundary_type[i]);
 
     if !tec.is_continental[i] {
@@ -41,7 +45,8 @@ fn pick(mesh: &SphereMesh, noise: &Noise3D, tec: &TectonicState, raw: &Elevation
         return Suite::FloodBasalt;
     }
 
-    let (young, belt_km) = (tec.orogeny_lift_m[i], tec.belt_dist_km[i]);
+    let stray = 1.0 + 1.2 * ragged(Vec3::new(6.4, 7.7, 1.9));
+    let (young, belt_km) = (tec.orogeny_lift_m[i] * stray, tec.belt_dist_km[i] * stray);
     match border {
         // Slices of the vanished ocean floor are pinched along the suture.
         B::Collision if young > 500.0 && belt_km < 90.0 && c > 0.30 => return Suite::Ophiolite,
@@ -59,7 +64,7 @@ fn pick(mesh: &SphereMesh, noise: &Noise3D, tec: &TectonicState, raw: &Elevation
     if young > 700.0 + 300.0 * c {
         return if b > 0.0 { Suite::FoldBelt } else { Suite::MetamorphicCore };
     }
-    let ancient = tec.paleo_relief_m[i] + 0.5 * young;
+    let ancient = tec.paleo_relief_m[i] * stray + 0.5 * young;
     if ancient > 850.0 + 300.0 * c {
         return if a > 0.40 { Suite::Batholith } else if b > 0.45 { Suite::FoldBelt } else { Suite::OldMassif };
     }

@@ -176,7 +176,7 @@ fn beside_rivers(world: &WorldSnapshot, valley: &Noise3D, site: &Site, km: f32) 
         let cell = world.mesh.nearest_cell(dir);
         let fine = [f64::from(dir.x), f64::from(dir.y), f64::from(dir.z)];
         let pixel = 0.3 * km;
-        let r = world.rivers.sample_fine(&world.mesh, valley, dir, fine, cell, pixel, 0.85 / pixel, None);
+        let r = world.rivers.sample_fine(&world.mesh, valley, dir, fine, cell, pixel, 0.85 / pixel, None, 0.0);
         r.corridor.max(r.firm).max(r.water)
     };
     let around = |at: Vec3, far: f32, n: usize| (0..n).map(move |k| walk(at, turned(at, site.axis, TAU * k as f32 / n as f32), far * km));
@@ -221,7 +221,9 @@ impl Volcano {
         let mut v = match site.setting {
             Setting::Arc | Setting::SecondRow => {
                 let height = if ground > 0.0 {
-                    ((480.0 + 620.0 * tail) * site.vigor * lerp(1.0, 0.8, age)).min(2900.0)
+                    // On fine cells the ground is already that of a mountain: few islands reach 3800 m, crests included.
+                    let most = if world.rivers.coast.held > 0.0 { (3000.0 - ground).max(0.5 * ground) } else { 2900.0 };
+                    ((480.0 + 620.0 * tail) * site.vigor * lerp(1.0, 0.8, age)).min(most.min(2900.0))
                 } else {
                     // At sea they start from the bottom, and many never reach the air.
                     depth.min(4200.0) + (900.0 * tail * site.vigor).min(2300.0) - 450.0

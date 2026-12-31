@@ -1,28 +1,30 @@
 //! From a sketch drawn by hand to the start of a world.
 //!
 //! A sketch only holds broad strokes. Coasts are frayed into gulfs & capes, a stroke of mountains becomes a chain
-//! highest along its middle, and islands are scattered where some are asked for. Then come the plates that
-//! explain all this. Inland, two of them collide under a chain. Along a coast, the sea floor sinks under the chain, as
-//! under the Andes: the simulation then finds by itself where the trench & the volcanoes lie. Elsewhere continents
-//! ride on their plate in one piece. From there the world is simulated like any other.
+//! highest along its middle, and islands string out along arcs where some are asked for (see [`archipelago`]). Then
+//! come the plates that explain all this. Inland, two of them collide under a chain. Along a coast, the sea floor sinks
+//! under the chain, as under the Andes, or under the arc, as under Java: the simulation then finds by itself where the
+//! trench & the volcanoes lie. Elsewhere continents ride on their plate in one piece. From there the world is simulated
+//! like any other.
 //!
 //! Distances are in km on a planet of the size of the Earth: a sketch covers the planet, whatever its radius.
 
+use crate::archipelago::Isle;
+use crate::refine::BROAD_RAD;
 use crate::tectonics::smooth_field;
-use crate::{continents, WorldSnapshot};
+use crate::volcanism::walk;
+use crate::{archipelago, continents, WorldSnapshot};
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use world_core::math::{lerp, smoothstep, Vec3};
 use world_core::noise::Noise3D;
 use world_core::sketch::{Sketch, Zone};
 use world_core::{BoundaryType, SphereMesh, WorldSeed};
 
-const EARTH_KM: f32 = 6371.0;
+pub(crate) const EARTH_KM: f32 = 6371.0;
 /// Further than any point of the planet.
 const FAR_KM: f32 = 25_000.0;
-/// Share of an archipelago that its islands take.
-const ISLANDS: f32 = 0.22;
 /// How much harder it is for a plate to grow across a chain or a trench than beside it.
 const BARRIER: f32 = 14.0;
 /// The same to enter a continent, whose own plate spreads over the sea floor around, and to cross the line where
@@ -36,9 +38,14 @@ const COASTAL_KM: (f32, f32) = (350.0, 1100.0);
 const OFFSHORE_KM: (f32, f32) = (1000.0, 260.0);
 /// Width of the shelf above a sea floor that sinks.
 const FOREARC_KM: f32 = 75.0;
+/// Way from the crest of an arc of islands to its trench, and to the sea behind it: volcanoes stand 120 to 340 km away
+/// from the trench.
+const ARC_KM: (f32, f32) = (170.0, 110.0);
 /// Speed at which plates meet under what was drawn, on the scale of Euler poles.
 const PUSH: f32 = 1.05;
 const MAX_PLATES: usize = 32;
+/// Depth of a shoal for its distance to the coast (m per km).
+const SHOAL_SLOPE: f32 = 1.2;
 const NO_FRONT: u32 = u32::MAX;
 const MASSIF_KM2: f32 = 150_000.0;
 /// Waters smaller than this share of the planet are no ocean.
@@ -48,6 +55,71 @@ const WIDE_KM: f32 = 300.0;
 /// Continents smaller than this share of the planet hold in one plate, unless mountains were drawn inside.
 const WHOLE: f32 = 0.25;
 
+/// How a sketch is read: strokes waver, coasts are frayed.
+struct Hand<'a> {
+    sketch: &'a Sketch,
+    warp: Noise3D,
+    fray: Noise3D,
+    folds: Noise3D,
+    bend_km: f32,
+    gulfs_km: f32,
+    bays_km: f32,
+    /// How much wider an island may get, in share of its width
+    growth: f32,
+}
+
+impl<'a> Hand<'a> {
+    /// `fine` if the world is for cells of 10 km, which show small islands & bays; the others stay as they always were.
+    fn new(seed: WorldSeed, sketch: &'a Sketch, fine: bool) -> Self {
+        // The noises below stay within about 0.15 of 0 two times out of three.
+        let loose = sketch.freedom.powf(0.8);
+        Self {
+            sketch,
+            warp: Noise3D::new(seed.stage_u64("drawing_warp")),
+            fray: Noise3D::new(seed.stage_u64("drawing_fray")),
+            folds: Noise3D::new(seed.stage_u64("drawing_folds")),
+            bend_km: lerp(160.0, 900.0, loose),
+            gulfs_km: lerp(if fine { 60.0 } else { 120.0 }, 1500.0, loose),
+            bays_km: lerp(if fine { 160.0 } else { 300.0 }, 1100.0, loose),
+            growth: if fine { 0.35 } else { f32::MAX },
+        }
+    }
+
+    /// Zone of a point. Strokes waver a little, chains of mountains more than the others.
+    fn zone(&self, p: Vec3) -> Zone {
+        let shift = |noise: &Noise3D, octaves: u32, frequency: f32, km: f32| {
+            let bend = |o: Vec3| noise.fbm(p + o, octaves, frequency, 2.1, 0.5);
+            Vec3::new(bend(Vec3::new(1.7, 8.2, 3.3)), bend(Vec3::new(6.1, 2.4, 9.6)), bend(Vec3::new(4.9, 5.8, 0.7))) * (km / EARTH_KM)
+        };
+        let q = p + shift(&self.warp, 4, 4.5, self.bend_km);
+        match self.sketch.zone_at(q.normalize()) {
+            Zone::Land | Zone::Mountains => match self.sketch.zone_at((q + shift(&self.folds, 3, 11.0, 480.0)).normalize()) {
+                Zone::Mountains => Zone::Mountains,
+                _ => Zone::Land,
+            },
+            other => other,
+        }
+    }
+
+    /// Which cells of a mesh are land, given the strokes of land & of water: gulfs, bays & capes, and islands off the
+    /// coast. The coast stays far from the middle of an isthmus or of a strait, or it would often cut the one & close
+    /// the other.
+    fn land(&self, mesh: &SphereMesh, ground: &Stroke, water: &Stroke) -> Vec<bool> {
+        let fray = &self.fray;
+        let room_km = |s: &Stroke, i: usize| (0.45 * s.half_km(i) - 0.3 * mesh.avg_edge_rad * EARTH_KM).max(0.0);
+        (0..mesh.cell_count())
+            .into_par_iter()
+            .map(|i| {
+                let p = mesh.positions[i];
+                let moved = self.gulfs_km * fray.fbm(p + Vec3::new(7.7, 3.1, 5.9), 3, 4.6, 2.05, 0.5) + self.bays_km * fray.fbm(p, 4, 12.0, 2.05, 0.56);
+                // Nor does an island grow out of proportion: at sea, both distances tell how wide the closest land is.
+                let wide_km = ground.axis_km[i] - ground.inner_km[i].abs();
+                ground.inner_km[i] + moved.clamp(-room_km(ground, i), room_km(water, i).min(self.growth * wide_km.max(0.0))) > 0.0
+            })
+            .collect()
+    }
+}
+
 /// What a sketch asks of each cell.
 pub struct Drawing {
     /// Distance to the coast, positive on land.
@@ -56,7 +128,7 @@ pub struct Drawing {
     pub crust: Vec<bool>,
     /// Height of the chains of mountains, from 0 to about 1 on the main massifs.
     pub chain: Vec<f32>,
-    /// Distance to the middle of the closest chain.
+    /// Distance to the middle of the closest chain or arc of islands.
     pub axis_km: Vec<f32>,
     /// Chains & trenches along the middle of which two plates meet, in patches, the largest first.
     belts: Vec<Vec<usize>>,
@@ -78,69 +150,29 @@ struct Front {
 }
 
 impl Drawing {
-    pub fn read(mesh: &SphereMesh, seed: WorldSeed, sketch: &Sketch) -> Self {
+    /// `fine`: see `Hand::new`.
+    pub fn read(mesh: &SphereMesh, seed: WorldSeed, sketch: &Sketch, fine: bool) -> Self {
         let n = mesh.cell_count();
-        let warp = Noise3D::new(seed.stage_u64("drawing_warp"));
-        let fray = Noise3D::new(seed.stage_u64("drawing_fray"));
-        let scatter = Noise3D::new(seed.stage_u64("drawing_islands"));
-        let folds = Noise3D::new(seed.stage_u64("drawing_folds"));
-        // The noises below stay within about 0.15 of 0 two times out of three.
-        let loose = sketch.freedom.powf(0.8);
-        let bend_km = lerp(160.0, 900.0, loose);
-        let gulfs_km = lerp(120.0, 1500.0, loose);
-        let bays_km = lerp(300.0, 1100.0, loose);
-        let shift = |noise: &Noise3D, p: Vec3, octaves: u32, frequency: f32, km: f32| {
-            let bend = |o: Vec3| noise.fbm(p + o, octaves, frequency, 2.1, 0.5);
-            Vec3::new(bend(Vec3::new(1.7, 8.2, 3.3)), bend(Vec3::new(6.1, 2.4, 9.6)), bend(Vec3::new(4.9, 5.8, 0.7))) * (km / EARTH_KM)
-        };
-
-        // Strokes waver a little, chains of mountains more than the others.
-        let zones: Vec<Zone> = mesh
-            .positions
-            .par_iter()
-            .map(|&p| {
-                let q = p + shift(&warp, p, 4, 4.5, bend_km);
-                match sketch.zone_at(q.normalize()) {
-                    Zone::Land | Zone::Mountains => match sketch.zone_at((q + shift(&folds, p, 3, 11.0, 480.0)).normalize()) {
-                        Zone::Mountains => Zone::Mountains,
-                        _ => Zone::Land,
-                    },
-                    other => other,
-                }
-            })
-            .collect();
-
-        // Gulfs, bays & capes, and islands off the coast. The coast stays far from the middle of an isthmus or of a
-        // strait, or it would often cut the one & close the other.
+        let hand = Hand::new(seed, sketch, fine);
+        let (fray, folds) = (&hand.fray, &hand.folds);
+        let zones: Vec<Zone> = mesh.positions.par_iter().map(|&p| hand.zone(p)).collect();
         let drawn = |i: usize| matches!(zones[i], Zone::Land | Zone::Mountains);
         let (ground, water) = (Stroke::of(mesh, drawn), Stroke::of(mesh, |i| !drawn(i)));
-        let room_km = |s: &Stroke, i: usize| (0.45 * s.half_km(i) - 0.3 * mesh.avg_edge_rad * EARTH_KM).max(0.0);
-        let mut land: Vec<bool> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let p = mesh.positions[i];
-                let moved = gulfs_km * fray.fbm(p + Vec3::new(7.7, 3.1, 5.9), 3, 4.6, 2.05, 0.5) + bays_km * fray.fbm(p, 4, 12.0, 2.05, 0.56);
-                ground.inner_km[i] + moved.clamp(-room_km(&ground, i), room_km(&water, i)) > 0.0
-            })
-            .collect();
+        let mut land = hand.land(mesh, &ground, &water);
         let archipelago = |i: usize| zones[i] == Zone::Islands;
-        let within_km = signed_km(mesh, archipelago);
-        for patch in patches(mesh, archipelago) {
-            // Fewer islands near the edge of what was painted: it does not show.
-            let mut rank: Vec<(f32, usize)> = patch
-                .iter()
-                .map(|&i| {
-                    let p = mesh.positions[i];
-                    let swarm = scatter.fbm(p + Vec3::new(5.3, 0.9, 2.2), 2, 6.5, 2.0, 0.5);
-                    (scatter.fbm(p, 4, 20.0, 2.1, 0.6) + 0.9 * swarm - 0.30 * (1.0 - smoothstep(0.0, 260.0, within_km[i])), i)
-                })
-                .collect();
-            rank.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-            for &(_, i) in &rank[..(ISLANDS * patch.len() as f32).ceil() as usize] {
-                land[i] = true;
-            }
-        }
-        let shore_km = signed_km(mesh, |i| land[i]);
+        let painted = patches(mesh, archipelago);
+        let (arcs, isle_km) = if fine {
+            let (isles, arcs) = archipelago::plan(mesh, seed, &painted, &ground.inner_km);
+            // Those that such wide cells hold
+            let of = archipelago::isle_of(mesh, seed, &isles, 10.0, |i| !land[i]);
+            land.iter_mut().zip(&of).for_each(|(land, &of)| *land |= of != archipelago::NO_ISLE);
+            (arcs, archipelago::isle_km(mesh, &isles))
+        } else {
+            (archipelago::lay(mesh, seed, &painted, &ground.inner_km, &mut land), vec![-FAR_KM; n])
+        };
+        let mut shore_km = signed_km(mesh, |i| land[i]);
+        let crests: Vec<(usize, Vec3)> = arcs.iter().flatten().copied().collect();
+        let (arc_km, crest_of) = spread(mesh, &crests.iter().map(|&(i, _)| (i, 0.0)).collect::<Vec<_>>(), |_, _| 1.0);
 
         let range = Stroke::of(mesh, |i| zones[i] == Zone::Mountains);
         // Channels & narrow seas are no ocean either.
@@ -163,6 +195,8 @@ impl Drawing {
                 None => belts.push(patch),
             }
         }
+        // The sea floor sinks under arcs too.
+        fronts.extend(arcs.iter().filter_map(|arc| Front::of_arc(mesh, arc, &open)));
         let coast: Vec<(usize, usize, u32)> = (0..).zip(&fronts).flat_map(|(k, f)| f.coast.iter().map(move |&(i, axis)| (i, axis, k))).collect();
         let (front_km, coast_of) = spread(mesh, &coast.iter().map(|&(i, ..)| (i, 0.0)).collect::<Vec<_>>(), |_, _| 1.0);
         // On the same side of the chain as the ocean that sinks
@@ -187,9 +221,13 @@ impl Drawing {
         let (bottom_km, bottom_of) = spread(mesh, &bottom, |_, _| 1.0);
 
         // Seas are shallow around the islands of an archipelago, and over the margins of continents. Where the sea
-        // floor sinks, the margin is narrow.
+        // floor sinks, the margin is narrow. The islands of an arc stand on the same ridge.
         let shelf: Vec<f32> = mesh.positions.par_iter().map(|&p| fray.fbm(p + Vec3::new(3.8, 7.1, 1.2), 3, 3.4, 2.0, 0.5)).collect();
-        let shallow = |i: usize| land[i] || (archipelago(i) && shore_km[i] > -110.0 - 500.0 * shelf[i]);
+        let shallow = |i: usize| {
+            let beyond = crests.get(crest_of[i] as usize).is_some_and(|&(c, out)| (mesh.positions[i] - mesh.positions[c]).dot(out) > 0.0);
+            let ridge = arc_km[i] < if beyond && seaward(i) { ARC_KM.0 } else { ARC_KM.1 };
+            land[i] || ridge || isle_km[i] > -60.0 - 250.0 * shelf[i].max(0.0) || (archipelago(i) && !(beyond && seaward(i)) && shore_km[i] > -110.0 - 500.0 * shelf[i])
+        };
         let count = |f: &dyn Fn(usize) -> bool| (0..n).filter(|&i| f(i)).count() as f32 / n as f32;
         let share = continents::crust_share(count(&|i| land[i])) + count(&|i| shallow(i)) - count(&|i| land[i]);
         let margin_km = |i: usize| {
@@ -238,7 +276,7 @@ impl Drawing {
         let mut chain: Vec<f32> = (0..n)
             .into_par_iter()
             .map(|i| {
-                if range.inner_km[i] < -500.0 || shore_km[i] < 0.0 {
+                if shore_km[i] < 0.0 || (range.inner_km[i] < -500.0 && !archipelago(i)) {
                     return 0.0;
                 }
                 let p = mesh.positions[i];
@@ -246,10 +284,16 @@ impl Drawing {
                 let ridge = folds.ridged(p + Vec3::new(0.0, 1.7, 3.1), 4, 9.5, 2.05, 0.54);
                 let hills = 0.34 * (range.inner_km[i].min(0.0) / 170.0).exp() * smoothstep(0.35, 0.95, ridge + 0.8 * massif);
                 let height = 1.0 - smoothstep(0.05, 1.0, range.axis_km[i] / (range.half_km(i) * (1.0 + 2.2 * massif).clamp(0.45, 1.5)));
-                height.max(hills) * (0.55 + 1.7 * massif + 0.55 * ridge).clamp(0.22, 1.12)
+                // Volcanoes of an arc, and the rugged heights of the other islands
+                let (least, on_arc) = if fine { (0.45, 0.45) } else { (0.16, 0.40) };
+                let isle = if archipelago(i) { least + on_arc * (-(arc_km[i] / 130.0).powi(2)).exp() } else { 0.0 };
+                height.max(hills).max(isle) * (0.55 + 1.7 * massif + 0.55 * ridge).clamp(0.22, 1.12)
             })
             .collect();
         smooth_field(mesh, &mut chain, 1);
+
+        archipelago::sow_shoals(mesh, seed, &painted, &crust, &arc_km, &mut shore_km);
+        let axis_km = range.axis_km.iter().zip(&arc_km).map(|(a, b)| a.min(*b)).collect();
 
         belts.retain(|b| b.len() >= 4);
         belts.sort_by_key(|b| Reverse(b.len()));
@@ -257,7 +301,7 @@ impl Drawing {
         for &i in belts.iter().flatten() {
             in_belt[i] = true;
         }
-        Self { shore_km, crust, chain, axis_km: range.axis_km, belts, in_belt, fronts, sinking }
+        Self { shore_km, crust, chain, axis_km, belts, in_belt, fronts, sinking }
     }
 
     /// Plate of each cell, and how many there are: about `wanted`, more if the drawing takes more.
@@ -436,24 +480,56 @@ impl Drawing {
     }
 }
 
+/// Islands of the archipelagos of a sketch, for a world on cells of 10 km. `mesh` is that of its plates.
+pub fn isles(mesh: &SphereMesh, seed: WorldSeed, sketch: &Sketch) -> Vec<Isle> {
+    let hand = Hand::new(seed, sketch, true);
+    let zones: Vec<Zone> = mesh.positions.par_iter().map(|&p| hand.zone(p)).collect();
+    let painted = patches(mesh, |i| zones[i] == Zone::Islands);
+    if painted.is_empty() {
+        return Vec::new();
+    }
+    let ground = Stroke::of(mesh, |i| matches!(zones[i], Zone::Land | Zone::Mountains));
+    archipelago::plan(mesh, seed, &painted, &ground.inner_km).0
+}
+
+/// `Drawing::shore_km` on a finer mesh, as precise as the sketch, and the island of each cell, see `archipelago::isle_of`.
+pub fn fine_shore(mesh: &SphereMesh, seed: WorldSeed, sketch: &Sketch, isles: &[Isle]) -> (Vec<f32>, Vec<u32>) {
+    let hand = Hand::new(seed, sketch, true);
+    let zones: Vec<Zone> = mesh.positions.par_iter().map(|&p| hand.zone(p)).collect();
+    let drawn = |i: usize| matches!(zones[i], Zone::Land | Zone::Mountains);
+    let (ground, water) = rayon::join(|| Stroke::of(mesh, drawn), || Stroke::of(mesh, |i| !drawn(i)));
+    let mut land = hand.land(mesh, &ground, &water);
+    let of = archipelago::isle_of(mesh, seed, isles, 0.0, |i| !land[i] && ground.inner_km[i] < -20.0);
+    land.iter_mut().zip(&of).for_each(|(land, &of)| *land |= of != archipelago::NO_ISLE);
+    (signed_km(mesh, |i| land[i]), of)
+}
+
 /// Keeps land & sea where they were drawn, whatever the relief makes of them: low hills & plains rise out of the
-/// sea, and shelves sink under it.
-pub fn hold_coast(mesh: &SphereMesh, hills: &Noise3D, shore_km: &[f32], volcano_m: &[f32], elevation_m: &mut [f32]) {
+/// sea, and shelves sink under it. Shoals stand right below its surface: noise brings islets out of them.
+///
+/// `held_km` is the distance to the coast that this relief already keeps to, on wider cells; empty if there is none.
+pub fn hold_coast(mesh: &SphereMesh, hills: &Noise3D, shore_km: &[f32], held_km: &[f32], volcano_m: &[f32], elevation_m: &mut [f32]) {
     // Smooth maximum of a height & of the least one allowed
     let above = |v: f32, least: f32, soft: f32| {
         let x = (v - least) / soft;
         least + soft * if x > 20.0 { x } else { x.exp().ln_1p() }
     };
+    let lower = |d: f32| lerp(0.45, 1.0, smoothstep(0.0, 200.0, d));
+    // The relief was made softer already.
+    let soft = if held_km.is_empty() { 1.0 } else { 0.3 };
     elevation_m.par_iter_mut().enumerate().for_each(|(i, h)| {
         let d = shore_km[i];
         if d > 0.0 {
             let hill = hills.ridged(mesh.positions[i] + Vec3::new(2.9, 4.4, 8.7), 4, 9.0, 2.1, 0.5);
             // Hills on islands & along the coast; inland, a slope that leads rivers to the sea.
             let least = 8.0 + 0.2 * d.min(1500.0) + 330.0 * hill * hill * (1.0 - (-d / 170.0).exp()) * (1.0 - smoothstep(150.0, 500.0, d));
-            *h = above(*h * lerp(0.45, 1.0, smoothstep(0.0, 200.0, d)), least, 45.0);
+            *h = above(*h * lower(d) / held_km.get(i).map_or(1.0, |&d| lower(d)), least, 45.0 * soft);
         } else if d < 0.0 && volcano_m[i] < 300.0 {
             let least = 15.0 + 110.0 * (1.0 - (d / 140.0).exp());
-            *h = -above(-*h, least, 30.0);
+            *h = -above(-*h, least, 30.0 * soft);
+            if d > -archipelago::SHOAL_KM {
+                *h = h.max(SHOAL_SLOPE * d);
+            }
         }
     });
 }
@@ -461,6 +537,11 @@ pub fn hold_coast(mesh: &SphereMesh, hills: &Noise3D, shore_km: &[f32], volcano_
 /// Sketch of an existing world, to start a drawing from.
 pub fn trace(world: &WorldSnapshot, width: usize, height: usize) -> Sketch {
     let (mesh, tec, h) = (&world.mesh, &world.tectonics, &world.elevation.elevation_m);
+    // Coasts are as precise as cells are, but a chain is one stroke, valleys included.
+    let mut broad = h.clone();
+    if mesh.avg_edge_rad < BROAD_RAD {
+        smooth_field(mesh, &mut broad, 9);
+    }
     // Broad strokes: what a cell shows must hold around it too.
     let mostly = |i: usize, f: &dyn Fn(usize) -> bool| {
         let around = mesh.neighbors_of(i);
@@ -468,8 +549,8 @@ pub fn trace(world: &WorldSnapshot, width: usize, height: usize) -> Sketch {
     };
     let zones: Vec<Zone> = (0..mesh.cell_count())
         .map(|i| {
-            let high = |i: usize| h[i] > 1200.0 && tec.orogeny_lift_m[i] + 0.72 * tec.paleo_relief_m[i] > 1700.0;
-            let sinking = |i: usize| h[i] < -5200.0 && matches!(tec.boundary_type[i], BoundaryType::SubductionOceanic | BoundaryType::SubductionContinental);
+            let high = |i: usize| broad[i] > 1200.0 && tec.orogeny_lift_m[i] + 0.72 * tec.paleo_relief_m[i] > 1700.0;
+            let sinking = |i: usize| broad[i] < -5200.0 && matches!(tec.boundary_type[i], BoundaryType::SubductionOceanic | BoundaryType::SubductionContinental);
             if h[i] > 0.0 {
                 if mostly(i, &high) { Zone::Mountains } else { Zone::Land }
             } else if mostly(i, &sinking) {
@@ -573,6 +654,21 @@ impl Front {
         let middle = order[0];
         (2 * coast.len() > axis.len()).then(|| Self { coast, middle: axis[middle], seaward: along[middle].cross(at(middle)) * side })
     }
+
+    /// The ocean `open` that an arc of islands bulges towards, if it lies along most of it.
+    fn of_arc(mesh: &SphereMesh, arc: &archipelago::Arc, open: &[bool]) -> Option<Self> {
+        let step_km = 0.4 * mesh.avg_edge_rad * EARTH_KM;
+        let look = |&(i, out): &(usize, Vec3)| {
+            let mut near = i;
+            (1..=(COASTAL_KM.1 / step_km) as usize).find_map(|s| {
+                near = mesh.nearest_cell_from(walk(mesh.positions[i], out, s as f32 * step_km / EARTH_KM), near);
+                open[near].then_some((near, i))
+            })
+        };
+        let coast: Vec<(usize, usize)> = arc.iter().filter_map(look).collect();
+        let &(middle, seaward) = arc.get(arc.len() / 2)?;
+        (arc.len() >= 4 && 2 * coast.len() > arc.len()).then_some(Self { coast, middle, seaward })
+    }
 }
 
 /// Painted strokes.
@@ -590,7 +686,7 @@ impl Stroke {
             .filter(|&i| painted(i) && mesh.neighbors_of(i).iter().all(|&nb| inner_km[nb as usize] <= inner_km[i] + 1.0))
             .map(|i| (i, 0.0))
             .collect();
-        let (mut axis_km, _) = spread(mesh, &middle, |_, _| 1.0);
+        let mut axis_km = away_km(mesh, &middle);
         axis_km.iter_mut().for_each(|d| *d = d.min(FAR_KM));
         Self { inner_km, axis_km }
     }
@@ -609,8 +705,37 @@ fn signed_km(mesh: &SphereMesh, inside: impl Fn(usize) -> bool) -> Vec<f32> {
         .filter(|&i| mesh.neighbors_of(i).iter().any(|&nb| inside[nb as usize] != inside[i]))
         .map(|i| (i, half_cell))
         .collect();
-    let (km, _) = spread(mesh, &edge, |_, _| 1.0);
+    let km = away_km(mesh, &edge);
     km.iter().zip(&inside).map(|(d, &inside)| if inside { d.min(FAR_KM) } else { -d.min(FAR_KM) }).collect()
+}
+
+/// Distance of each cell to the closest of `starts`, each with one of its own.
+fn away_km(mesh: &SphereMesh, starts: &[(usize, f32)]) -> Vec<f32> {
+    if mesh.avg_edge_rad >= BROAD_RAD {
+        return spread(mesh, starts, |_, _| 1.0).0;
+    }
+    // On millions of cells, each one asks its neighbors which start they are close to: ten times faster, and in a
+    // straight line.
+    let mut km = vec![f32::INFINITY; mesh.cell_count()];
+    let mut from = vec![0u32; mesh.cell_count()];
+    let mut queue = VecDeque::with_capacity(starts.len());
+    for (k, &(i, c)) in starts.iter().enumerate() {
+        (km[i], from[i]) = (c, k as u32);
+        queue.push_back(i as u32);
+    }
+    while let Some(i) = queue.pop_front() {
+        let k = from[i as usize];
+        let (start, own_km) = starts[k as usize];
+        for &nb in mesh.neighbors_of(i as usize) {
+            let j = nb as usize;
+            let c = own_km + (mesh.positions[start] - mesh.positions[j]).length() * EARTH_KM;
+            if c < km[j] - 0.01 {
+                (km[j], from[j]) = (c, k);
+                queue.push_back(nb);
+            }
+        }
+    }
+    km
 }
 
 /// Cost to go from the closest of `starts`, each with a cost of its own, to every cell, and which one that is.
@@ -641,7 +766,7 @@ fn spread(mesh: &SphereMesh, starts: &[(usize, f32)], toll: impl Fn(usize, usize
 }
 
 /// Patches of neighboring cells where `inside` holds.
-fn patches(mesh: &SphereMesh, inside: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
+pub(crate) fn patches(mesh: &SphereMesh, inside: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
     let mut seen = vec![false; mesh.cell_count()];
     let mut all = Vec::new();
     for start in 0..seen.len() {
@@ -708,6 +833,22 @@ mod tests {
             Zone::Trench
         } else {
             Zone::Sea
+        }
+    }
+
+    /// Cells of 10 km start from a relief whose coasts are already low: they must not go down again.
+    #[test]
+    fn a_coast_held_twice_stays_the_same() {
+        let mesh = SphereMesh::generate(6);
+        let km: Vec<f32> = mesh.positions.iter().map(|p| p.y.asin() * EARTH_KM).collect();
+        let (hills, calm) = (Noise3D::new(7), vec![0.0; km.len()]);
+        let mut once: Vec<f32> = km.iter().map(|&d| if d > 0.0 { 2500.0 } else { -3000.0 }).collect();
+        hold_coast(&mesh, &hills, &km, &[], &calm, &mut once);
+        assert!((0..km.len()).any(|i| km[i] > 0.0 && once[i] < 2000.0) && once.iter().any(|&h| h > 2400.0));
+        let mut twice = once.clone();
+        hold_coast(&mesh, &hills, &km, &km, &calm, &mut twice);
+        for i in 0..km.len() {
+            assert!((twice[i] - once[i]).abs() < 12.0, "{} km from the coast: {} m, then {} m", km[i], once[i], twice[i]);
         }
     }
 
@@ -833,7 +974,7 @@ mod tests {
         let mesh = SphereMesh::generate(7);
         let sketch = Sketch::draw(1024, 512, 0.25, zone);
         for seed in ["terra-001", "gamma", "zephyr", "alpha", "orion", "aethel"] {
-            let d = Drawing::read(&mesh, WorldSeed::from_str(seed), &sketch);
+            let d = Drawing::read(&mesh, WorldSeed::from_str(seed), &sketch, false);
             let at = |lat: f32, lon: f32| mesh.nearest_cell(Vec3::from_lat_lon(lat.to_radians(), lon.to_radians()));
             let lands = patches(&mesh, |i| d.shore_km[i] > 0.0);
             let land_of = |i: usize| lands.iter().position(|l| l.contains(&i));

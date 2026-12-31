@@ -7,6 +7,7 @@ use crate::geology::band_fade;
 use crate::lod::SampledPoint;
 use crate::palette::{lerp_rgb, scale_rgb};
 use crate::woods::Lay;
+use world_core::hand::by_hand;
 use world_core::math::{lerp, smoothstep};
 use world_core::noise::{Noise3D, LANES};
 
@@ -109,7 +110,10 @@ impl Lie {
         let scree = rest * gathers * broken * (1.0 - bare) * (1.0 - s.form.dune);
 
         let (snow, ice) = self.snow(s, rise);
-        Mantle { bare, scree, snow, ice }
+        // Stones added by hand leave tufts between them; snow added by hand holds on anything but walls.
+        let stony = if s.hand.rocks > 0.0 { (s.hand.rocks * (0.80 + 0.5 * p.ragged)).clamp(0.0, 1.0) } else { s.hand.rocks };
+        let snowed = if s.hand.snow > 0.0 { s.hand.snow * (1.0 - 0.8 * smoothstep(0.9, 1.4, self.steep)) } else { s.hand.snow };
+        Mantle { bare: by_hand(bare, stony), scree: scree * (1.0 + s.hand.rocks.min(0.0)), snow: by_hand(snow, snowed), ice }
     }
 
     /// Lasting snow. The colder, the steeper the ground that keeps it: near its limit it only lies in

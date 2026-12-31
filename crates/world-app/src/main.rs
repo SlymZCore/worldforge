@@ -3,24 +3,26 @@
 
 mod assets;
 mod reload;
+mod saves;
 mod window;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use world_core::math::Vec3;
-use world_core::{Permafrost, Rock, WorldParams, WorldSeed};
+use world_core::{Permafrost, Rock, Stroke, WorldParams, WorldSeed};
 use world_render::lod::gpu::{self, Card, CardWorld};
 use world_render::section::{self, Under};
 use world_render::{
-    compute_vertex_colors, compute_vertex_heights, inspect, render_flat_map_png, render_lod_tile_binary,
+    compute_vertex_colors, compute_vertex_heights, extreme, inspect, render_flat_map_png, render_lod_tile_binary,
     Projection, RenderLayer, Terrain,
 };
 use world_sim::ocean::{sea_ice_cover, sea_surface_c};
+use world_sim::stop::{Stopped, Stopper};
 use world_sim::{WorldPipeline, WorldSnapshot};
 
 /// Lays out what is sent to the graphics card.
@@ -52,26 +54,121 @@ struct App {
     quiet_tile_pool: rayon::ThreadPool,
     /// The graphics card, once ready to draw tiles
     card: OnceLock<Arc<Card>>,
-    /// Generations running or waiting.
+    /// Generations running or waiting, except those that refine a draft: any other world goes before these.
     generating: AtomicUsize,
+    /// Whether the one that runs refines a draft.
+    refining: AtomicBool,
+    /// Held while the world on screen gives way to another one. Always locked after `pipeline` & before `state`.
+    editing: Mutex<()>,
+    stopper: Stopper,
+    /// Whether the last world is kept for the next start. A plain server, used for tests, leaves that of the user alone.
+    windowed: bool,
 }
 
 struct AppState {
+    /// Its rivers may have yet to follow what was changed by hand, see `WorldSnapshot::water_is_late`.
     snapshot: Arc<WorldSnapshot>,
     /// Eroded relief of that world, computed as tiles need it.
     terrain: Arc<Terrain>,
     /// That world on the graphics card, which then draws the tiles
     on_card: Option<Arc<CardWorld>>,
+    /// Whether it only shows, on wide cells or with former rivers, what a better world will look like: the page then asks
+    /// for that one.
+    draft: bool,
+    /// Lowest & highest altitudes drawn, once known. Held while they are searched.
+    extremes: Arc<Mutex<Option<ExtremesResponse>>>,
     version: u64,
 }
 
 impl App {
+    fn new(pipeline: WorldPipeline, snapshot: Arc<WorldSnapshot>, draft: bool, windowed: bool) -> Self {
+        // 0 = one thread per processor
+        let tile_pool = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                // Tiles of one level may have to compute the ground of coarser ones.
+                .stack_size(16 << 20)
+                .thread_name(|i| format!("tile-{i}"))
+                .start_handler(move |_| {
+                    if threads == 1 {
+                        lower_thread_priority();
+                    }
+                })
+                .build()
+                .expect("tile threads")
+        };
+        Self {
+            stopper: pipeline.stopper.clone(),
+            pipeline: Mutex::new(pipeline),
+            state: Mutex::new(AppState {
+                terrain: Arc::new(Terrain::new(&snapshot)),
+                snapshot,
+                on_card: None,
+                draft,
+                extremes: Arc::default(),
+                version: 1,
+            }),
+            tile_cache: Mutex::new(TileCache::new(1)),
+            tile_pool: tile_pool(0),
+            tile_turns: Default::default(),
+            next_turn: AtomicUsize::new(0),
+            families: std::array::from_fn(|_| Mutex::new(())),
+            quiet_tile_pool: tile_pool(1),
+            generating: AtomicUsize::new(0),
+            refining: AtomicBool::new(false),
+            editing: Mutex::new(()),
+            windowed,
+            card: OnceLock::new(),
+        }
+    }
+
     /// Copies a world to the graphics card, if there is one that can draw.
     fn send(&self, snapshot: &WorldSnapshot, terrain: &Terrain) -> Option<Arc<CardWorld>> {
         let card = self.card.get()?;
         let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(CardWorld::new(card, snapshot, terrain)))).ok()?;
         gpu::lend(terrain, &sent);
         Some(sent)
+    }
+
+    /// Draws a tile, with the card if it can.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&self, snap: &WorldSnapshot, terrain: &Terrain, on_card: Option<Arc<CardWorld>>, face: u8, level: u8, x: u32, y: u32, layer: RenderLayer) -> Vec<u8> {
+        let quiet = self.generating.load(Ordering::Relaxed) > 0;
+        let draw = || render_lod_tile_binary(snap, terrain, face, level, x, y, layer);
+        let by_card = on_card.and_then(|w| {
+            let tile = || w.tile(snap, terrain, face, level, x, y, layer);
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(tile));
+            if drawn.is_err() {
+                // A card that failed once with a world is left alone.
+                let mut state = self.state.lock().unwrap();
+                state.on_card.take_if(|now| Arc::ptr_eq(now, &w));
+            }
+            drawn.ok().flatten()
+        });
+        if let Some(tile) = by_card {
+            tile
+        } else if quiet {
+            self.quiet_tile_pool.install(draw)
+        } else {
+            // Siblings wait here for the first one, without taking the turn of another tile.
+            let family = (x >> 2).wrapping_mul(31).wrapping_add(y >> 2).wrapping_mul(7).wrapping_add(face.into());
+            let orphan = || !terrain.has_parent(level.min(17), face.min(5), x, y);
+            let first = orphan().then(|| self.families[family as usize % self.families.len()].lock().unwrap_or_else(|e| e.into_inner()));
+            // Once the first is done, the others go on together.
+            let _family = first.filter(|_| orphan());
+            let turn = self.next_turn.fetch_add(1, Ordering::Relaxed) % self.tile_turns.len();
+            let _turn = self.tile_turns[turn].lock().unwrap_or_else(|e| e.into_inner());
+            self.tile_pool.install(draw)
+        }
+    }
+
+    /// Keeps a world for the next start.
+    fn keep(&self, snapshot: &WorldSnapshot) {
+        if self.windowed {
+            if let Err(e) = saves::write(&saves_dir(), saves::LAST, &snapshot.params) {
+                println!("The last world is not kept: {e}");
+            }
+        }
     }
 
     /// Gets the card ready, which takes a while the first time: the driver compiles its code.
@@ -82,19 +179,35 @@ impl App {
         match Card::open(CARD_CODE) {
             Ok(card) => {
                 let _ = self.card.set(Arc::new(card));
-                // No generation may slip in between.
-                let _pipeline = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
-                let (snapshot, terrain) = {
-                    let s = self.state.lock().unwrap();
-                    (Arc::clone(&s.snapshot), Arc::clone(&s.terrain))
-                };
-                let on_card = self.send(&snapshot, &terrain);
-                self.state.lock().unwrap().on_card = on_card;
+                // The next worlds are sent by those who make them, but another one may slip in meanwhile.
+                loop {
+                    let (snapshot, terrain, version) = {
+                        let s = self.state.lock().unwrap();
+                        if s.on_card.is_some() {
+                            break;
+                        }
+                        (Arc::clone(&s.snapshot), Arc::clone(&s.terrain), s.version)
+                    };
+                    let on_card = self.send(&snapshot, &terrain);
+                    let mut s = self.state.lock().unwrap();
+                    if s.version == version {
+                        s.on_card = on_card;
+                        break;
+                    }
+                }
                 println!("Tiles are drawn by the graphics card");
             }
             Err(why) => println!("Tiles are drawn by the processor ({why})"),
         }
     }
+}
+
+/// What the page tells of the world to keep.
+#[derive(Deserialize)]
+struct SaveRequest {
+    name: String,
+    layer: String,
+    view: serde_json::Value,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -189,8 +302,16 @@ fn layer_to_u8(layer: RenderLayer) -> u8 {
 #[derive(Serialize)]
 struct StateResponse<'a> {
     version: u64,
+    draft: bool,
     params: &'a WorldParams,
     stats: &'a world_core::WorldStats,
+}
+
+#[derive(Serialize)]
+struct ExtremesResponse {
+    version: u64,
+    min_elevation_m: f32,
+    max_elevation_m: f32,
 }
 
 /// What covers a point of land.
@@ -409,6 +530,11 @@ fn static_dir() -> PathBuf {
     direct
 }
 
+/// Where the worlds of the user are kept, see `saves.rs`.
+fn saves_dir() -> PathBuf {
+    static_dir().with_file_name("mondes")
+}
+
 fn serve_static(req: Request, rel_path: &str, mime: &str) {
     match assets::read(&static_dir(), rel_path) {
         Some(bytes) => {
@@ -512,6 +638,7 @@ fn handle_request(mut req: Request, app: &App) {
             let guard = state.lock().unwrap();
             let payload = StateResponse {
                 version: guard.version,
+                draft: guard.draft,
                 params: &guard.snapshot.params,
                 stats: &guard.snapshot.stats,
             };
@@ -520,7 +647,92 @@ fn handle_request(mut req: Request, app: &App) {
         (Method::Get, "/api/sketch") => {
             // The current world as a sketch, to draw from.
             let snap = Arc::clone(&state.lock().unwrap().snapshot);
-            send_json(req, &world_sim::drawing::trace(&snap, 1024, 512));
+            send_json(req, &world_sim::drawing::trace(&snap, 4096, 2048));
+        }
+        (Method::Get, "/api/saves") => send_json(req, &saves::list(&saves_dir())),
+        (Method::Get, "/api/save") => {
+            let id: u64 = query.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
+            match saves::read(&saves_dir(), id) {
+                Ok(save) => send_bytes(req, save),
+                Err(e) => send_error(req, 404, &e.to_string()),
+            }
+        }
+        // Browsers do not let a page of another site send PUT nor DELETE.
+        (Method::Put, "/api/save") => {
+            let asked: SaveRequest = match serde_json::from_reader(req.as_reader()) {
+                Ok(asked) => asked,
+                Err(e) => {
+                    send_error(req, 400, &format!("Invalid save: {e}"));
+                    return;
+                }
+            };
+            let (snap, ver) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), guard.version)
+            };
+            if query.get("ver").and_then(|s| s.parse().ok()) != Some(ver) {
+                send_error(req, 409, "Un autre monde vient d'être généré : réessaie quand il est affiché.");
+                return;
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            // That of the save to replace, if any
+            let id = query.get("id").and_then(|s| s.parse().ok()).unwrap_or(now);
+            let save = serde_json::json!({
+                "name": asked.name,
+                "saved_at": now,
+                "layer": asked.layer,
+                "view": asked.view,
+                "params": snap.params,
+            });
+            match saves::write(&saves_dir(), id, &save) {
+                Ok(()) => send_json(req, &id),
+                Err(e) => send_error(req, 500, &e.to_string()),
+            }
+        }
+        (Method::Delete, "/api/save") => {
+            let id = query.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
+            match saves::remove(&saves_dir(), id) {
+                Ok(()) => send_json(req, &true),
+                Err(e) => send_error(req, 404, &e.to_string()),
+            }
+        }
+        (Method::Post, "/api/edit") => {
+            let edits: Vec<Stroke> = match serde_json::from_reader(req.as_reader()) {
+                Ok(edits) => edits,
+                Err(e) => {
+                    send_error(req, 400, &format!("Invalid edits: {e}"));
+                    return;
+                }
+            };
+            let wanted = query.get("ver").and_then(|s| s.parse().ok());
+            // Nobody else changes the world meanwhile.
+            let _turn = app.editing.lock().unwrap_or_else(|e| e.into_inner());
+            let (old, terrain) = {
+                let s = state.lock().unwrap();
+                if wanted != Some(s.version) {
+                    drop(s);
+                    send_error(req, 409, "Un autre monde vient d'être généré : réessaie quand il est affiché.");
+                    return;
+                }
+                (Arc::clone(&s.snapshot), Arc::clone(&s.terrain))
+            };
+            let snap = Arc::new(old.with_edits(edits));
+            app.keep(&snap);
+            let terrain = Arc::new(terrain.again());
+            let on_card = app.send(&snap, &terrain);
+            let mut guard = state.lock().unwrap();
+            guard.draft = snap.water_is_late() || snap.is_draft();
+            let former = (std::mem::replace(&mut guard.on_card, on_card), std::mem::replace(&mut guard.terrain, terrain));
+            guard.snapshot = snap;
+            guard.extremes = Arc::default();
+            guard.version += 1;
+            // The rivers being worked out are those of the former relief.
+            if app.refining.load(Ordering::SeqCst) {
+                app.stopper.stop();
+            }
+            send_json(req, &StateResponse { version: guard.version, draft: guard.draft, params: &guard.snapshot.params, stats: &guard.snapshot.stats });
+            drop(guard);
+            drop(former);
         }
         (Method::Post, "/api/generate") => {
             let mut body = String::new();
@@ -535,25 +747,80 @@ fn handle_request(mut req: Request, app: &App) {
                     return;
                 }
             };
-            app.generating.fetch_add(1, Ordering::Relaxed);
+            let quick = query.contains_key("draft");
+            // Version of the draft to refine
+            let refined: Option<u64> = query.get("of").map(|v| v.parse().unwrap_or(0));
+            if refined.is_none() {
+                app.generating.fetch_add(1, Ordering::SeqCst);
+                if app.refining.load(Ordering::SeqCst) {
+                    app.stopper.stop();
+                }
+            }
             let mut pipeline = pipeline.lock().unwrap_or_else(|e| e.into_inner());
-            let made = catch_unwind(AssertUnwindSafe(|| pipeline.generate(params)));
-            app.generating.fetch_sub(1, Ordering::Relaxed);
-            let Ok(snap) = made.map(Arc::new) else {
-                // Its caches may be half made.
-                *pipeline = WorldPipeline::new();
-                send_error(req, 500, "La simulation s'est arrêtée sur une erreur.");
-                return;
+            app.stopper.reset();
+            if let Some(version) = refined {
+                app.refining.store(true, Ordering::SeqCst);
+                let current = {
+                    let s = state.lock().unwrap();
+                    s.version == version && s.draft
+                };
+                // Whoever comes from now on sees that this one refines, and stops it.
+                if !current || app.generating.load(Ordering::SeqCst) > 0 {
+                    app.refining.store(false, Ordering::SeqCst);
+                    send_error(req, 409, "Another world is wanted");
+                    return;
+                }
+            }
+            let made = catch_unwind(AssertUnwindSafe(|| if quick { pipeline.draft(params) } else { (pipeline.generate(params), false) }));
+            app.refining.store(false, Ordering::SeqCst);
+            if refined.is_none() {
+                app.generating.fetch_sub(1, Ordering::SeqCst);
+            }
+            let (snap, draft) = match made {
+                Ok((snap, draft)) => (Arc::new(snap), draft),
+                Err(why) if why.is::<Stopped>() => {
+                    send_error(req, 409, "Another world is wanted");
+                    return;
+                }
+                Err(_) => {
+                    // Its caches may be half made.
+                    *pipeline = WorldPipeline::new();
+                    pipeline.stopper = app.stopper.clone();
+                    send_error(req, 500, "La simulation s'est arrêtée sur une erreur.");
+                    return;
+                }
             };
+            // Strokes painted meanwhile are not in this world; the next ones wait until it is there.
+            let _turn = app.editing.lock().unwrap_or_else(|e| e.into_inner());
+            if refined.is_some_and(|v| state.lock().unwrap().version != v) {
+                send_error(req, 409, "Another world is wanted");
+                return;
+            }
+            app.keep(&snap);
             let terrain = Arc::new(Terrain::new(&snap));
-            let on_card = app.send(&snap, &terrain);
+            let on_card = app.send(&snap, &terrain).or_else(|| {
+                // A world on cells of 10 km takes 6 GB of the card: two of them may not fit. The tiles that are being
+                // drawn hold the former one a little longer.
+                let old = state.lock().unwrap().on_card.take()?;
+                for _ in 0..100 {
+                    if Arc::strong_count(&old) == 1 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                drop(old);
+                app.send(&snap, &terrain)
+            });
             let mut guard = state.lock().unwrap();
             guard.terrain = terrain;
             let old = std::mem::replace(&mut guard.on_card, on_card);
             guard.snapshot = snap;
+            guard.extremes = Arc::default();
+            guard.draft = draft;
             guard.version += 1;
             let payload = StateResponse {
                 version: guard.version,
+                draft,
                 params: &guard.snapshot.params,
                 stats: &guard.snapshot.stats,
             };
@@ -592,33 +859,7 @@ fn handle_request(mut req: Request, app: &App) {
             let buf: Vec<u8> = if let Some(cached) = cached {
                 (*cached).clone()
             } else {
-                let quiet = app.generating.load(Ordering::Relaxed) > 0;
-                let draw = || render_lod_tile_binary(&snap, &terrain, face, level, x, y, layer);
-                let by_card = on_card.and_then(|w| {
-                    let tile = || w.tile(&snap, &terrain, face, level, x, y, layer);
-                    let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(tile));
-                    if drawn.is_err() {
-                        // A card that failed once is left alone.
-                        state.lock().unwrap().on_card = None;
-                    }
-                    drawn.ok().flatten()
-                });
-                let rendered = if let Some(tile) = by_card {
-                    tile
-                } else if quiet {
-                    app.quiet_tile_pool.install(draw)
-                } else {
-                    // Siblings wait here for the first one, without taking the turn of another tile.
-                    let family = (x >> 2).wrapping_mul(31).wrapping_add(y >> 2).wrapping_mul(7).wrapping_add(face.into());
-                    let orphan = || !terrain.has_parent(cache_key.level, cache_key.face, x, y);
-                    let first = orphan().then(|| app.families[family as usize % app.families.len()].lock().unwrap_or_else(|e| e.into_inner()));
-                    // Once the first is done, the others go on together.
-                    let _family = first.filter(|_| orphan());
-                    let turn = app.next_turn.fetch_add(1, Ordering::Relaxed) % app.tile_turns.len();
-                    let _turn = app.tile_turns[turn].lock().unwrap_or_else(|e| e.into_inner());
-                    app.tile_pool.install(draw)
-                };
-                let arc = Arc::new(rendered);
+                let arc = Arc::new(app.draw(&snap, &terrain, on_card, face, level, x, y, layer));
                 let copy = (*arc).clone();
                 tile_cache.lock().unwrap().insert(cache_key, arc);
                 copy
@@ -628,6 +869,29 @@ fn handle_request(mut req: Request, app: &App) {
                 // Versions restart at 1 with the server: a browser cache would mix worlds up.
                 .with_header(header("Cache-Control", "no-store"));
             let _ = req.respond(resp);
+        }
+        (Method::Get, "/api/extremes") => {
+            let (snap, terrain, extremes, ver) = {
+                let guard = state.lock().unwrap();
+                (Arc::clone(&guard.snapshot), Arc::clone(&guard.terrain), Arc::clone(&guard.extremes), guard.version)
+            };
+            let mut known = extremes.lock().unwrap_or_else(|e| e.into_inner());
+            if known.is_none() {
+                let tile = |face: u8, level: u8, x: u32, y: u32| {
+                    // The card may get ready meanwhile, and the search is pointless once another world is there.
+                    let on_card = {
+                        let guard = state.lock().unwrap();
+                        (guard.version == ver).then(|| guard.on_card.clone())?
+                    };
+                    Some(app.draw(&snap, &terrain, on_card, face, level, x, y, RenderLayer::Elevation))
+                };
+                let found = |highest: bool| extreme(&snap, &terrain, highest, tile);
+                *known = found(false).zip(found(true)).map(|(min_elevation_m, max_elevation_m)| ExtremesResponse { version: ver, min_elevation_m, max_elevation_m });
+            }
+            match &*known {
+                Some(found) => send_json(req, found),
+                None => send_error(req, 409, "Another world has been generated"),
+            }
         }
         (Method::Get, "/api/mesh/geometry") => {
             let mesh = {
@@ -929,11 +1193,27 @@ fn serve(server: &Server, answer: impl Fn(Request)) {
     }
 }
 
+/// The last world shown, if it can still be made.
+fn last_world(dir: &Path, pipeline: &mut WorldPipeline) -> Option<(WorldSnapshot, bool)> {
+    let params: WorldParams = serde_json::from_slice(&saves::read(dir, saves::LAST).ok()?).ok()?;
+    // Otherwise a panic would end the program, now and at each start.
+    window::STARTED.store(true, Ordering::Relaxed);
+    let made = catch_unwind(AssertUnwindSafe(|| pipeline.draft(params))).ok();
+    window::STARTED.store(false, Ordering::Relaxed);
+    if made.is_none() {
+        // Its caches may be half made.
+        *pipeline = WorldPipeline::new();
+    }
+    made
+}
+
 fn main() {
     let opening = window::start();
+    let windowed = opening.is_some();
     let mut pipeline = WorldPipeline::new();
-    let initial_params = WorldParams::default();
-    let initial_snapshot = Arc::new(pipeline.generate(initial_params));
+    let last = if windowed { last_world(&saves_dir(), &mut pipeline) } else { None };
+    let (initial_snapshot, draft) = last.unwrap_or_else(|| pipeline.draft(WorldParams::presets().swap_remove(0).params));
+    let initial_snapshot = Arc::new(initial_snapshot);
     println!(
         "WorldForge ready — {} cells ({} tris) generated in {:.1} ms",
         initial_snapshot.stats.cell_count,
@@ -941,38 +1221,7 @@ fn main() {
         initial_snapshot.stats.total_ms
     );
 
-    // 0 = one thread per processor
-    let tile_pool = |threads: usize| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            // Tiles of one level may have to compute the ground of coarser ones.
-            .stack_size(16 << 20)
-            .thread_name(|i| format!("tile-{i}"))
-            .start_handler(move |_| {
-                if threads == 1 {
-                    lower_thread_priority();
-                }
-            })
-            .build()
-            .expect("tile threads")
-    };
-    let app = Arc::new(App {
-        pipeline: Mutex::new(pipeline),
-        state: Mutex::new(AppState {
-            terrain: Arc::new(Terrain::new(&initial_snapshot)),
-            snapshot: initial_snapshot,
-            on_card: None,
-            version: 1,
-        }),
-        tile_cache: Mutex::new(TileCache::new(1)),
-        tile_pool: tile_pool(0),
-        tile_turns: Default::default(),
-        next_turn: AtomicUsize::new(0),
-        families: std::array::from_fn(|_| Mutex::new(())),
-        quiet_tile_pool: tile_pool(1),
-        generating: AtomicUsize::new(0),
-        card: OnceLock::new(),
-    });
+    let app = Arc::new(App::new(pipeline, initial_snapshot, draft, windowed));
     {
         let app = Arc::clone(&app);
         std::thread::spawn(move || app.open_card());
@@ -1015,6 +1264,50 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use world_core::Tool;
+
+    #[test]
+    fn edits_show_at_once_and_rivers_follow() {
+        use std::io::{Read, Write};
+        let mut pipeline = WorldPipeline::new();
+        let mut params = WorldParams::default();
+        params.mesh.subdivision = 5;
+        let world = Arc::new(pipeline.generate(params));
+        let app = Arc::new(App::new(pipeline, world, false, false));
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let address = server.server_addr().to_ip().unwrap();
+        let worker = std::thread::spawn({
+            let (server, app) = (Arc::clone(&server), Arc::clone(&app));
+            move || serve(&server, |req| handle_request(req, &app))
+        });
+        let post = |path: &str, body: String| -> (u16, serde_json::Value) {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+            write!(stream, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            let body = &body[body.find('{').unwrap()..=body.rfind('}').unwrap()];
+            (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap())
+        };
+        let hill = r#"{"tool":"raise","radius_km":400,"hardness":0.5,"amount":2000,"path":[[10,20]]}"#;
+        let trees = r#"{"tool":"trees","radius_km":400,"hardness":0.5,"amount":1,"path":[[10,20]]}"#;
+
+        let (status, shown) = post("/api/edit?ver=1", format!("[{trees}]"));
+        assert!(status == 200 && shown["version"] == 2 && shown["draft"] == false, "plants move no water: {shown}");
+        let (status, shown) = post("/api/edit?ver=2", format!("[{trees},{hill}]"));
+        assert!(status == 200 && shown["version"] == 3 && shown["draft"] == true, "{shown}");
+        assert_eq!(shown["params"]["edits"].as_array().unwrap().len(), 2);
+        let params = shown["params"].to_string();
+        assert_eq!(post("/api/edit?ver=2", "[]".into()).0, 409, "strokes of another world");
+        assert_eq!(post("/api/edit?ver=3", format!("[{}]", hill.replace("raise", "explode"))).0, 400);
+        assert_eq!(post("/api/generate?of=2", params.clone()).0, 409, "rivers of a former relief");
+        let (status, followed) = post("/api/generate?of=3", params);
+        assert!(status == 200 && followed["version"] == 4 && followed["draft"] == false && followed["params"] == shown["params"], "{followed}");
+        assert!(!app.state.lock().unwrap().snapshot.water_is_late());
+        server.unblock();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn a_panic_only_concerns_its_request() {
@@ -1042,21 +1335,77 @@ mod tests {
         worker.join().unwrap();
     }
 
+    #[test]
+    fn the_last_world_comes_back() {
+        let dir = std::env::temp_dir().join(format!("worldforge-last-{}", std::process::id()));
+        let mut pipeline = WorldPipeline::new();
+        assert!(last_world(&dir, &mut pipeline).is_none());
+        let mut params = WorldParams::default();
+        params.seed = "autre".into();
+        params.mesh.subdivision = 4;
+        saves::write(&dir, saves::LAST, &params).unwrap();
+        assert!(saves::list(&dir).is_empty());
+        let (world, draft) = last_world(&dir, &mut pipeline).unwrap();
+        assert!(!draft);
+        assert_eq!(serde_json::to_string(&world.params).unwrap(), serde_json::to_string(&params).unwrap());
+        assert!(!window::STARTED.load(Ordering::Relaxed));
+        std::fs::write(dir.join("dernier.json"), "{").unwrap();
+        assert!(last_world(&dir, &mut pipeline).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Both run the same functions: only the rounding of a few mathematics may differ.
     /// On 4/9/362/424, some pixels lie as near to two cells.
     #[test]
     fn the_card_draws_like_the_processor() {
-        let card = match Card::open(CARD_CODE) {
-            Ok(card) if !CARD_CODE.is_empty() => Arc::new(card),
-            _ => return println!("no graphics card to test"),
-        };
+        let Some(card) = card() else { return };
         let world = WorldPipeline::new().generate(WorldParams::default());
-        let (terrain, own) = (Terrain::new(&world), Terrain::new(&world));
-        let on_card = CardWorld::new(&card, &world, &terrain);
-        for (face, level, x, y) in [(2u8, 0u8, 0u32, 0u32), (4, 3, 2, 2), (0, 6, 0, 25), (2, 9, 98, 196), (1, 10, 440, 440), (4, 9, 362, 424), (2, 14, 3155, 6295), (2, 16, 12620, 25180)] {
+        let tiles = [(2u8, 0u8, 0u32, 0u32), (4, 3, 2, 2), (0, 6, 0, 25), (2, 9, 98, 196), (1, 10, 440, 440), (4, 9, 362, 424), (2, 14, 3155, 6295), (2, 16, 12620, 25180)];
+        same_tiles(&card, &world, &Terrain::new(&world), &tiles);
+    }
+
+    /// The same under the brush, before & after rivers have followed it.
+    #[test]
+    fn the_card_draws_what_was_changed_by_hand() {
+        let Some(card) = card() else { return };
+        let mut pipeline = WorldPipeline::new();
+        let mut params = WorldParams::default();
+        let world = pipeline.generate(params.clone());
+        // Around the middle of 2/9/98/196, a land of the world of these tests
+        let stroke = |tool, radius_km, amount, east: f64| Stroke { tool, radius_km, hardness: 0.5, amount, biome: (tool == Tool::Biome).then_some(world_core::Biome::Savanna), path: vec![[47.5, 60.0 + east], [47.6, 60.1 + east]] };
+        let tools = [(Tool::Raise, 30.0, 900.0), (Tool::Rough, 20.0, 0.8), (Tool::Smooth, 12.0, 0.7), (Tool::Raise, 5.0, -200.0), (Tool::Trees, 15.0, 1.0), (Tool::Grass, 15.0, -1.0), (Tool::Rocks, 15.0, 0.8), (Tool::Snow, 15.0, 0.6), (Tool::Sand, 15.0, 0.9), (Tool::Lake, 8.0, 1.0), (Tool::Biome, 25.0, 0.9)];
+        params.edits = tools.iter().zip([0.0, 0.2, 0.1, -0.1, 0.3, -0.3, 0.15, -0.2, 0.4, -0.35, 0.35]).map(|(&(tool, km, amount), east)| stroke(tool, km, amount, east)).collect();
+        let at = |level: u8| {
+            let (x, y, z) = { let p = Vec3::from_lat_lon(47.5f32.to_radians(), 60f32.to_radians()); (p.x, p.y, p.z) };
+            let to = |v: f32| ((v / y + 1.0) * 0.5 * (1u32 << level) as f32) as u32;
+            assert!(y > x.abs() && y > z.abs());
+            (2u8, level, to(x), to(-z))
+        };
+        let tiles = [at(6), at(9), at(11), at(14)];
+        let late = world.with_edits(params.edits.clone());
+        assert!(late.water_is_late());
+        same_tiles(&card, &late, &Terrain::new(&world).again(), &tiles);
+        let settled = pipeline.generate(params);
+        same_tiles(&card, &settled, &Terrain::new(&settled), &tiles);
+    }
+
+    fn card() -> Option<Arc<Card>> {
+        match Card::open(CARD_CODE) {
+            Ok(card) if !CARD_CODE.is_empty() => Some(Arc::new(card)),
+            _ => {
+                println!("no graphics card to test");
+                None
+            }
+        }
+    }
+
+    fn same_tiles(card: &Arc<Card>, world: &WorldSnapshot, terrain: &Terrain, tiles: &[(u8, u8, u32, u32)]) {
+        let own = terrain.again();
+        let on_card = CardWorld::new(card, world, terrain);
+        for &(face, level, x, y) in tiles {
             for layer in [RenderLayer::Physical, RenderLayer::Biomes] {
-                let theirs = on_card.tile(&world, &terrain, face, level, x, y, layer).expect("drawn by the card");
-                let ours = render_lod_tile_binary(&world, &own, face, level, x, y, layer);
+                let theirs = on_card.tile(world, terrain, face, level, x, y, layer).expect("drawn by the card");
+                let ours = render_lod_tile_binary(world, &own, face, level, x, y, layer);
                 assert_eq!(ours.len(), theirs.len(), "{face}/{level}/{x}/{y}");
                 let far = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count() as f64 / ours.len() as f64;
                 println!("{face}/{level}/{x}/{y} {layer:?}: {:.4} % of the bytes differ", 100.0 * far);
