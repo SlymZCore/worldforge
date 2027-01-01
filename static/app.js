@@ -3364,6 +3364,8 @@ async function init() {
   requestAnimationFrame(renderLoop);
   await restoreAfterReload();
   await refineOldWorld();
+  // Claude (mcp/worldforge.mjs) changes the world without this window: a still view would not find out.
+  setInterval(() => { if (!document.hidden && !brush.sending && !brush.stroke) followWorld(); }, 2000);
 }
 
 // The first time this version runs, the world that was open on cells of 60 km goes on with cells of 10 km. From then

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "worldforge": {
+      "command": "node",
+      "args": ["mcp/worldforge.mjs"]
+    }
+  }
+}
