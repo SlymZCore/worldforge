@@ -336,9 +336,9 @@
     "semantic_hash": ""
   },
   "static/app.js": {
-    "mtime": 1798764515.3030388,
-    "seen": 1798764521.5084362,
-    "ast_hash": "43f80634f50dada22d2e09df014469e2",
+    "mtime": 1798819887.7953339,
+    "seen": 1798820012.0713444,
+    "ast_hash": "7296b27cfcaff9145942cc4b62b0fda6",
     "semantic_hash": ""
   },
   "static/geology.js": {
@@ -645,6 +645,636 @@
     "mtime": 1798779925.049227,
     "seen": 1798779938.433827,
     "ast_hash": "9d64e01b96d934dbba400fc4cb335b54",
+    "semantic_hash": ""
+  },
+  "tree-generator/demo/viewer.js": {
+    "mtime": 1798816272.246475,
+    "seen": 1798816295.7962394,
+    "ast_hash": "03a6ee4fc6ff2d5380f6d7cf967e043f",
+    "semantic_hash": ""
+  },
+  "tree-generator/export.js": {
+    "mtime": 1798816095.0937424,
+    "seen": 1798816295.7962394,
+    "ast_hash": "beee09cd5a4cd54ec270deaacde6b8c1",
+    "semantic_hash": ""
+  },
+  "tree-generator/package.json": {
+    "mtime": 1798816095.051431,
+    "seen": 1798816295.7962394,
+    "ast_hash": "4be42d7a2dfb3894f3aff0b6a5fafebf",
+    "semantic_hash": ""
+  },
+  "tree-generator/tree-generator.js": {
+    "mtime": 1798816206.9288647,
+    "seen": 1798816295.7962394,
+    "ast_hash": "b24ad5a8e00f9ea019cf4c582bf91bf4",
+    "semantic_hash": ""
+  },
+  "tree-generator/README.md": {
+    "mtime": 1798818913.0544593,
+    "seen": 1798820012.0713444,
+    "ast_hash": "7fc146eff9ea29cd7fc827b47c4cdc25",
+    "semantic_hash": ""
+  },
+  "tree-generator/demo.html": {
+    "mtime": 1798816095.4854963,
+    "seen": 1798816295.7962394,
+    "ast_hash": "0df0bfca038a308dff95b245ae562978",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkBamboo-normal.jpg": {
+    "mtime": 1798815968.189325,
+    "seen": 1798816295.7962394,
+    "ast_hash": "b8d603a4a482d5c0984147c9c960bca0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkBamboo.jpg": {
+    "mtime": 1798815968.197003,
+    "seen": 1798816295.7962394,
+    "ast_hash": "8928f5e2b47f0c3f4aa01cae45eb4266",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkBirch-normal.jpg": {
+    "mtime": 1798815968.206736,
+    "seen": 1798816295.7962394,
+    "ast_hash": "35366facfa9d7591584711fc6d1d14a0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkBirch.jpg": {
+    "mtime": 1798815968.211912,
+    "seen": 1798816295.7962394,
+    "ast_hash": "77e4cbce089e5a4203e8be49a11721b2",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkFern-normal.jpg": {
+    "mtime": 1798815968.217041,
+    "seen": 1798816295.7962394,
+    "ast_hash": "ee9405f34e08d500d6ad32aeff532706",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkFern.jpg": {
+    "mtime": 1798815968.2221744,
+    "seen": 1798816295.7962394,
+    "ast_hash": "4a39ec19b4382b9875d2f4faa16f2305",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkFibres-normal.jpg": {
+    "mtime": 1798815968.2278318,
+    "seen": 1798816295.7962394,
+    "ast_hash": "ef9056257a34f1aad695c8e3ec03a9f2",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkFibres.jpg": {
+    "mtime": 1798815968.2334712,
+    "seen": 1798816295.7962394,
+    "ast_hash": "ba43990b1ffda764185adce94997a5cb",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkFlakes-normal.jpg": {
+    "mtime": 1798815968.2385583,
+    "seen": 1798816295.7962394,
+    "ast_hash": "78652476090e216cccba35672ac3e372",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkFlakes.jpg": {
+    "mtime": 1798815968.2436876,
+    "seen": 1798816295.7962394,
+    "ast_hash": "3fa983ad37d5b3e69a9693f01f355f83",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkPalm-normal.jpg": {
+    "mtime": 1798815968.248803,
+    "seen": 1798816295.7962394,
+    "ast_hash": "1527fad4c9fa6b617545b65683436c09",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkPalm.jpg": {
+    "mtime": 1798815968.25393,
+    "seen": 1798816295.7962394,
+    "ast_hash": "e13c9a1301fc26490b056c41c090b874",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkPlates-normal.jpg": {
+    "mtime": 1798815968.2590652,
+    "seen": 1798816295.7962394,
+    "ast_hash": "81d0b3d2e5a5c11ec7c26a903c95ddca",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkPlates.jpg": {
+    "mtime": 1798815968.2642548,
+    "seen": 1798816295.7962394,
+    "ast_hash": "0d2eee741e4934671b01e959db697131",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkRidges-normal.jpg": {
+    "mtime": 1798815968.269374,
+    "seen": 1798816295.7962394,
+    "ast_hash": "db1c622277fb00d93b4a07c193fd2dd8",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkRidges.jpg": {
+    "mtime": 1798815968.274517,
+    "seen": 1798816295.7962394,
+    "ast_hash": "b7ec8ce09076cd663cfa9e1c19cf9beb",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkScales-normal.jpg": {
+    "mtime": 1798815968.2796142,
+    "seen": 1798816295.7962394,
+    "ast_hash": "039b03560c0e6f3e2dec34daa78ededa",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkScales.jpg": {
+    "mtime": 1798815968.2857866,
+    "seen": 1798816295.7962394,
+    "ast_hash": "06441884cb198c10e600d615b9d75147",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkSmooth-normal.jpg": {
+    "mtime": 1798815968.2909172,
+    "seen": 1798816295.7974918,
+    "ast_hash": "aa3e8fd04dcba142ab40214c89fcd707",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkSmooth.jpg": {
+    "mtime": 1798815968.2960527,
+    "seen": 1798816295.7974918,
+    "ast_hash": "a41934a856568c11b96359218d681e4b",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkTwig-normal.jpg": {
+    "mtime": 1798815968.3022177,
+    "seen": 1798816295.7974918,
+    "ast_hash": "f5d1584aa7308c83cf550ca101c801de",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkTwig.jpg": {
+    "mtime": 1798815968.307342,
+    "seen": 1798816295.7974918,
+    "ast_hash": "1638491318384c36e20dae53f87a57ac",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkTwisted-normal.jpg": {
+    "mtime": 1798815968.312476,
+    "seen": 1798816295.7974918,
+    "ast_hash": "1b69a86f1872c6d33f697216e889ee46",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/barkTwisted.jpg": {
+    "mtime": 1798815968.3171184,
+    "seen": 1798816295.7974918,
+    "ast_hash": "dc706bc545027bd0a70fcb00ee1b3fc9",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/cactus-normal.jpg": {
+    "mtime": 1798815968.321687,
+    "seen": 1798816295.7974918,
+    "ast_hash": "b46856382b65eb79b4ba6cd386df9ddc",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/cactus.jpg": {
+    "mtime": 1798815968.3268096,
+    "seen": 1798816295.7974918,
+    "ast_hash": "36de65090efb649ce3ef92ae01d41e5b",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-acacia-normal.jpg": {
+    "mtime": 1798815968.3329542,
+    "seen": 1798816295.7974918,
+    "ast_hash": "acc2c3143971583e590e1c7438754d43",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-acacia.png": {
+    "mtime": 1798815968.3421576,
+    "seen": 1798816295.7974918,
+    "ast_hash": "f0e5c2b2ed21037164a26a038e9ee32d",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-bamboo-normal.jpg": {
+    "mtime": 1798815968.3472762,
+    "seen": 1798816295.7974918,
+    "ast_hash": "e2d7912e6ce6ccec7911dae9686b48db",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-bamboo.png": {
+    "mtime": 1798815968.3556705,
+    "seen": 1798816295.7974918,
+    "ast_hash": "18ff7f91c6f62b34e1df83ed40eaecb7",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-baobab-normal.jpg": {
+    "mtime": 1798815968.3611667,
+    "seen": 1798816295.7974918,
+    "ast_hash": "f0dd306ef7049b9a41addaff34bc891b",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-baobab.png": {
+    "mtime": 1798815968.3703575,
+    "seen": 1798816295.7974918,
+    "ast_hash": "40f3c45383deeefcc3e9b9c452fe6415",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-beech-normal.jpg": {
+    "mtime": 1798815968.3754544,
+    "seen": 1798816295.7974918,
+    "ast_hash": "4d86eb1f89663a8d6e2f5518bbabe82a",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-beech.png": {
+    "mtime": 1798815968.384621,
+    "seen": 1798816295.7974918,
+    "ast_hash": "0e1e99b2e9b50486b859980f8c0bf36f",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-birch-normal.jpg": {
+    "mtime": 1798815968.3897176,
+    "seen": 1798816295.7974918,
+    "ast_hash": "1d1833fb97782dd0dda7a8e072660c44",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-birch.png": {
+    "mtime": 1798815968.3979218,
+    "seen": 1798816295.7974918,
+    "ast_hash": "6bcfd3f45b8e0d28488d50eed7ea651c",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-bush-normal.jpg": {
+    "mtime": 1798815968.4040587,
+    "seen": 1798816295.7974918,
+    "ast_hash": "beb599a036b0d64862110e1a48735827",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-bush.png": {
+    "mtime": 1798815968.4124265,
+    "seen": 1798816295.7974918,
+    "ast_hash": "ce369ecf212b305372798207cdd4d863",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-cypress-normal.jpg": {
+    "mtime": 1798815968.4180322,
+    "seen": 1798816295.7974918,
+    "ast_hash": "3a2dd00a2213d91495e90c8faace16ed",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-cypress.png": {
+    "mtime": 1798815968.425697,
+    "seen": 1798816295.7974918,
+    "ast_hash": "5cc04f6cc49991943957d134f43907eb",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-datepalm-dry.png": {
+    "mtime": 1798815968.4349294,
+    "seen": 1798816295.7974918,
+    "ast_hash": "a29c36159682395e8ecfe2dc2350e256",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-datepalm-normal.jpg": {
+    "mtime": 1798815968.4411192,
+    "seen": 1798816295.7974918,
+    "ast_hash": "2f66540bb8338b10415d859bff227463",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-datepalm.png": {
+    "mtime": 1798815968.449292,
+    "seen": 1798816295.7974918,
+    "ast_hash": "7c61aa1c498b1dd13a7f58aca5b464ec",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-dipterocarp-normal.jpg": {
+    "mtime": 1798815968.4544024,
+    "seen": 1798816295.7974918,
+    "ast_hash": "06a4b9a5d7a210b41d864227515bdb30",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-dipterocarp.png": {
+    "mtime": 1798815968.4637346,
+    "seen": 1798816295.7974918,
+    "ast_hash": "0838e3d95b64cd51fc3e0f5a733f19d0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-fern-normal.jpg": {
+    "mtime": 1798815968.4688914,
+    "seen": 1798816295.7974918,
+    "ast_hash": "9665d3643490c7fe59a677ed430a4e3a",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-fern.png": {
+    "mtime": 1798815968.4780915,
+    "seen": 1798816295.7974918,
+    "ast_hash": "39439b9294cdddd29f24654e4365f562",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-fig-normal.jpg": {
+    "mtime": 1798815968.483209,
+    "seen": 1798816295.7974918,
+    "ast_hash": "9526b9b8be6ecebc90fb22d8133f7942",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-fig.png": {
+    "mtime": 1798815968.493514,
+    "seen": 1798816295.7974918,
+    "ast_hash": "c020e13af9b464a928ea6ae6648d1dcb",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-fir-normal.jpg": {
+    "mtime": 1798815968.498784,
+    "seen": 1798816295.7974918,
+    "ast_hash": "9af614d2cc78433270401cf370b561e0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-fir.png": {
+    "mtime": 1798815968.511102,
+    "seen": 1798816295.7974918,
+    "ast_hash": "bd1a99d597268f55880708e45223a221",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-heath-normal.jpg": {
+    "mtime": 1798815968.516799,
+    "seen": 1798816295.7974918,
+    "ast_hash": "508818521804c9a3fc820bd038bf7db8",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-heath.png": {
+    "mtime": 1798815968.5269842,
+    "seen": 1798816295.7974918,
+    "ast_hash": "f154f9b8ac6091bccd483b2826451deb",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-holm-normal.jpg": {
+    "mtime": 1798815968.5321085,
+    "seen": 1798816295.7974918,
+    "ast_hash": "3f1dd3e935ed5f92ed8d44e7ebfe29f2",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-holm.png": {
+    "mtime": 1798815968.5413482,
+    "seen": 1798816295.7974918,
+    "ast_hash": "c7a411ee5b2d0fed9beab68ee207a85d",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-kapok-normal.jpg": {
+    "mtime": 1798815968.5464373,
+    "seen": 1798816295.7974918,
+    "ast_hash": "fd77fa21f4fc6a8498699a90ca06b7f2",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-kapok.png": {
+    "mtime": 1798815968.556703,
+    "seen": 1798816295.7974918,
+    "ast_hash": "2e9357c514f1754502b77ed77e9601d6",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-larch-normal.jpg": {
+    "mtime": 1798815968.5618572,
+    "seen": 1798816295.7974918,
+    "ast_hash": "a7efab137dd9333aa0d15f8b1d09045c",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-larch.png": {
+    "mtime": 1798815968.5700593,
+    "seen": 1798816295.7974918,
+    "ast_hash": "6402d44a486725b558f30a70e6dcb77c",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-laurel-normal.jpg": {
+    "mtime": 1798815968.575183,
+    "seen": 1798816295.7974918,
+    "ast_hash": "16390080ee52186b2bdf198212f430b7",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-laurel.png": {
+    "mtime": 1798815968.5849226,
+    "seen": 1798816295.7974918,
+    "ast_hash": "3c058fd83b46cb657a83d6551187c7f4",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-mangrove-normal.jpg": {
+    "mtime": 1798815968.589001,
+    "seen": 1798816295.7974918,
+    "ast_hash": "4cfcbfa325bfc777f03671b2cd1f1648",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-mangrove.png": {
+    "mtime": 1798815968.5982482,
+    "seen": 1798816295.7974918,
+    "ast_hash": "1f9211bfbe5c0b490e6fb2951ea7c0c1",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-maple-normal.jpg": {
+    "mtime": 1798815968.603362,
+    "seen": 1798816295.7974918,
+    "ast_hash": "a9daaba14828a5fa48a3da57c139b5de",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-maple.png": {
+    "mtime": 1798815968.6115046,
+    "seen": 1798816295.7974918,
+    "ast_hash": "0eb9fe591f44f25c2f64c2a3ab0f5eba",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-oak-normal.jpg": {
+    "mtime": 1798815968.6176374,
+    "seen": 1798816295.7974918,
+    "ast_hash": "e849fbd21891219a7bfa88ce9ebbd251",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-oak.png": {
+    "mtime": 1798815968.6268947,
+    "seen": 1798816295.7974918,
+    "ast_hash": "67d314dbdb69f7fdd875a9915e7ed82f",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-olive-normal.jpg": {
+    "mtime": 1798815968.6320975,
+    "seen": 1798816295.7974918,
+    "ast_hash": "87d4b9af474fa7d759b6da1f5dcb1f91",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-olive.png": {
+    "mtime": 1798815968.6413603,
+    "seen": 1798816295.7974918,
+    "ast_hash": "bf37a8366f60d4667dd46c8b6f6a248d",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-palm-dry.png": {
+    "mtime": 1798815968.650586,
+    "seen": 1798816295.7974918,
+    "ast_hash": "fc295575c92ad0c353fd39aec66a422b",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-palm-normal.jpg": {
+    "mtime": 1798815968.6547177,
+    "seen": 1798816295.7974918,
+    "ast_hash": "0ef8b7e80f5515fdae391be228f82e6a",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-palm.png": {
+    "mtime": 1798815968.6640687,
+    "seen": 1798816295.7974918,
+    "ast_hash": "9e99e4c6cfa3efa06d37dfdcafd813f9",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-pine-normal.jpg": {
+    "mtime": 1798815968.6692677,
+    "seen": 1798816295.7974918,
+    "ast_hash": "0d4985e8946de7a8724b73a278f58277",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-pine.png": {
+    "mtime": 1798815968.6795182,
+    "seen": 1798816295.7974918,
+    "ast_hash": "c4f3d75ac068cda085a022c83624e4a0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-poplar-normal.jpg": {
+    "mtime": 1798815968.6856678,
+    "seen": 1798816295.7974918,
+    "ast_hash": "eb7cef94596c5e6f3cc6db50ae6fe375",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-poplar.png": {
+    "mtime": 1798815968.6938548,
+    "seen": 1798816295.7974918,
+    "ast_hash": "33efc36e3032a0adde7d9033aab9fb4b",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-redwood-normal.jpg": {
+    "mtime": 1798815968.6990173,
+    "seen": 1798816295.7974918,
+    "ast_hash": "b6bd4e98441cf6c457785878de3833c8",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-redwood.png": {
+    "mtime": 1798815968.7087402,
+    "seen": 1798816295.7974918,
+    "ast_hash": "15987fd8a63460415e8a3681660f9ecb",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-sage-normal.jpg": {
+    "mtime": 1798815968.7139106,
+    "seen": 1798816295.7974918,
+    "ast_hash": "0a4a2b1b7bbcd9e3ae2c34cfc0012e2d",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-sage.png": {
+    "mtime": 1798815968.7231824,
+    "seen": 1798816295.7974918,
+    "ast_hash": "f6faf218985f4129d30e53030dd22a61",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-saxaul-normal.jpg": {
+    "mtime": 1798815968.7293515,
+    "seen": 1798816295.7974918,
+    "ast_hash": "438e88e8cf1ca8d9658590fbd6624022",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-saxaul.png": {
+    "mtime": 1798815968.737493,
+    "seen": 1798816295.7974918,
+    "ast_hash": "8c6e9f0a7018ea7053ec01296a6652b0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-spruce-normal.jpg": {
+    "mtime": 1798815968.7437086,
+    "seen": 1798816295.7974918,
+    "ast_hash": "2ed525d44332d1e1fb45c8caff027aa5",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-spruce.png": {
+    "mtime": 1798815968.75238,
+    "seen": 1798816295.7974918,
+    "ast_hash": "bae84779c956e794225274ff95fc2ae0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-teak-normal.jpg": {
+    "mtime": 1798815968.7579975,
+    "seen": 1798816295.7974918,
+    "ast_hash": "0501913dd75840c223038c9926174440",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-teak.png": {
+    "mtime": 1798815968.7667086,
+    "seen": 1798816295.7974918,
+    "ast_hash": "9f650d29755d531b4401adc728a99aa0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-treefern-dry.png": {
+    "mtime": 1798815968.775994,
+    "seen": 1798816295.7974918,
+    "ast_hash": "64c37543bea597a662381265489382af",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-treefern-normal.jpg": {
+    "mtime": 1798815968.780109,
+    "seen": 1798816295.7974918,
+    "ast_hash": "8992a6c79a532a6dab4081e833f5a2bd",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-treefern.png": {
+    "mtime": 1798815968.7904015,
+    "seen": 1798816295.7974918,
+    "ast_hash": "6a30a53df9f68889e4a9b134242cccd6",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-willow-normal.jpg": {
+    "mtime": 1798815968.7945051,
+    "seen": 1798816295.7974918,
+    "ast_hash": "db3869f4c3b290af53576c9c10c491af",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-willow.png": {
+    "mtime": 1798815968.803725,
+    "seen": 1798816295.7974918,
+    "ast_hash": "c01aebb66cbe745c4b2426ea40f913b0",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-yucca-dry.png": {
+    "mtime": 1798815968.8129425,
+    "seen": 1798816295.7974918,
+    "ast_hash": "44f919d35c758fc42899914e42d71da2",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-yucca-normal.jpg": {
+    "mtime": 1798815968.8201735,
+    "seen": 1798816295.7974918,
+    "ast_hash": "29dc91f9882fb5065d8da86df8e06ccf",
+    "semantic_hash": ""
+  },
+  "tree-generator/textures/leaf-yucca.png": {
+    "mtime": 1798815968.8373451,
+    "seen": 1798816295.7974918,
+    "ast_hash": "82da23802ec0571871105466a1ffc3c6",
+    "semantic_hash": ""
+  },
+  ".mcp.json": {
+    "mtime": 1798819881.6428554,
+    "seen": 1798820012.0713444,
+    "ast_hash": "2c8d714e77fd9db8f3609fd2aa420997",
+    "semantic_hash": ""
+  },
+  "mcp/worldforge.mjs": {
+    "mtime": 1798819942.1382072,
+    "seen": 1798820012.0713444,
+    "ast_hash": "bd63c54ca0e5da90c78ce1aa6bcf84f6",
+    "semantic_hash": ""
+  },
+  "mcp/worldforge.test.mjs": {
+    "mtime": 1798819949.5556056,
+    "seen": 1798820012.0713444,
+    "ast_hash": "ead0f0c7429b1deffdd6f546c61d94eb",
+    "semantic_hash": ""
+  },
+  "tree-generator/images/arbres.png": {
+    "mtime": 1798818912.596137,
+    "seen": 1798820012.0713444,
+    "ast_hash": "532e305c85bd5f6c76efeba4feb69eb5",
+    "semantic_hash": ""
+  },
+  "tree-generator/images/demo.png": {
+    "mtime": 1798818912.907443,
+    "seen": 1798820012.0713444,
+    "ast_hash": "2cb91ff995c836efaf0172b4db71e4dd",
     "semantic_hash": ""
   }
 }
