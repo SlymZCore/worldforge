@@ -129,7 +129,7 @@ pub fn by_hand(natural: f32, touch: f32) -> f32 {
     if touch > 0.0 { natural + (1.0 - natural) * touch } else { natural * (1.0 + touch) }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Laid {
     tool: Tool,
     /// Radius of the brush & of its hard core (radians).
@@ -147,7 +147,7 @@ struct Laid {
     last: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Knot {
     pos: Vec3,
     /// For smoothing: plane that follows the heights already given by hand around it (m, m per radian).
@@ -266,6 +266,13 @@ impl Hand {
     pub fn nears(&self, dir: Vec3) -> bool {
         let b = if self.offsets.is_empty() { return false } else { square_of([dir.x, dir.y, dir.z].map(f64::from)) };
         self.offsets[b] < self.offsets[b + 1]
+    }
+
+    /// Balls (middle & radius) out of which two hands of the same world change the same things.
+    pub fn apart(&self, other: &Self) -> Vec<(Vec3, f32)> {
+        let same = |(a, b): &(&Laid, &Laid)| a == b && self.knots[a.first as usize..=a.last as usize] == other.knots[b.first as usize..=b.last as usize];
+        let same = self.strokes.iter().zip(&other.strokes).take_while(same).count();
+        self.strokes[same..].iter().chain(&other.strokes[same..]).map(|s| (s.mid, s.around)).collect()
     }
 
     /// Strokes that dug the ground: middle & radius of the ball around each one, and radius of its brush (radians).

@@ -56,6 +56,7 @@ pub fn sea_surface_c(air_c: f32) -> f32 {
     air_c.max(FREEZING_C)
 }
 
+#[derive(Clone, Copy, Default)]
 struct Link {
     cell: u32,
     dx: f32,
@@ -78,46 +79,54 @@ pub fn run_ocean(
     let is_sea = |i: usize| elevation_m[i] <= 0.0;
     let cell_m = mesh.avg_edge_rad * radius;
 
-    let links: Vec<Vec<Link>> = (0..n)
+    let all_links: Vec<[Link; 6]> = (0..n)
         .into_par_iter()
         .map(|i| {
-            if !is_sea(i) {
-                return Vec::new();
-            }
-            let p = mesh.positions[i];
-            let (east, north) = p.tangent_basis();
-            mesh.neighbors_of(i)
-                .iter()
-                .map(|&nb| {
+            let mut links = [Link::default(); 6];
+            if is_sea(i) {
+                let p = mesh.positions[i];
+                let (east, north) = p.tangent_basis();
+                for (link, &nb) in links.iter_mut().zip(mesh.neighbors_of(i)) {
                     let d = (mesh.positions[nb as usize] - p) * radius;
                     let (dx, dy) = (d.dot(east), d.dot(north));
-                    Link { cell: nb, dx, dy, dist: (dx * dx + dy * dy).sqrt().max(1.0) }
-                })
-                .collect()
+                    *link = Link { cell: nb, dx, dy, dist: (dx * dx + dy * dy).sqrt().max(1.0) };
+                }
+            }
+            links
         })
         .collect();
+    let links = |i: usize| &all_links[i][..if is_sea(i) { mesh.neighbors_of(i).len() } else { 0 }];
     let stress = |v: Vec3| v * (1.225 * 0.0013 * v.length());
 
     // ---- 1. Gyres ----
     let beta_ref = 2.0 * omega / radius;
     let friction = beta_ref * 0.8 * BOUNDARY_WIDTH_M.max(1.8 * cell_m);
+    // Planetary waves carry the signal westward: sweeping that way converges in few passes. Cells are numbered in that
+    // order, all land being the last one: those next to each other are then close in memory.
+    let mut cells: Vec<u32> = (0..n as u32).into_par_iter().filter(|&i| is_sea(i as usize)).collect();
+    cells.par_sort_unstable_by(|&a, &b| mesh.lons[b as usize].total_cmp(&mesh.lons[a as usize]).then(a.cmp(&b)));
+    let ashore = cells.len() as u32;
+    let mut number = vec![ashore; n];
+    cells.iter().zip(0..).for_each(|(&i, k)| number[i as usize] = k);
+    let number = |cell: u32| number[cell as usize];
     struct Row {
-        cell: u32,
-        pull: Vec<(u32, f32)>,
+        /// Neighbors & how hard each one pulls, 0 for a missing one
+        from: [u32; 6],
+        pull: [f32; 6],
         inv_sum: f32,
         forcing: f32,
     }
-    let mut rows: Vec<Row> = (0..n)
-        .into_par_iter()
-        .filter(|&i| is_sea(i))
-        .map(|i| {
+    let rows: Vec<Row> = cells
+        .par_iter()
+        .map(|&i| {
+            let i = i as usize;
             let (east, north) = mesh.positions[i].tangent_basis();
             let own = stress(wind[i]);
             // Rotation of the wind stress. The wind over land is slowed by the ground, not by the
             // sea: ignore it, or every coast would spin its own eddy.
             let (mut sxx, mut syy, mut sxy) = (0.0f32, 0.0f32, 0.0f32);
             let (mut sx_n, mut sy_n, mut sx_e, mut sy_e) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for l in &links[i] {
+            for l in links(i) {
                 let j = l.cell as usize;
                 let diff = if is_sea(j) { stress(wind[j]) - own } else { Vec3::ZERO };
                 let (de, dn) = (diff.dot(east), diff.dot(north));
@@ -133,32 +142,26 @@ pub fn run_ocean(
             let curl = (syy * sx_n - sxy * sy_n) / det - (sxx * sy_e - sxy * sx_e) / det;
 
             let beta = beta_ref * mesh.lats[i].cos();
-            let east_sq: f32 = links[i].iter().map(|l| l.dx.max(0.0).powi(2)).sum();
-            let k = links[i].len() as f32;
-            let pull: Vec<(u32, f32)> = links[i]
-                .iter()
-                .map(|l| {
-                    let diffusion = friction * 4.0 / (k * l.dist * l.dist);
-                    (l.cell, diffusion + beta * l.dx.max(0.0) / east_sq.max(1.0))
-                })
-                .collect();
-            let inv_sum = 1.0 / pull.iter().map(|&(_, a)| a).sum::<f32>();
+            let east_sq: f32 = links(i).iter().map(|l| l.dx.max(0.0).powi(2)).sum();
+            let k = links(i).len() as f32;
+            let (mut from, mut pull) = ([ashore; 6], [0.0f32; 6]);
+            for (l, (from, pull)) in links(i).iter().zip(from.iter_mut().zip(&mut pull)) {
+                let diffusion = friction * 4.0 / (k * l.dist * l.dist);
+                (*from, *pull) = (number(l.cell), diffusion + beta * l.dx.max(0.0) / east_sq.max(1.0));
+            }
+            let inv_sum = 1.0 / pull.iter().sum::<f32>();
             let forcing = curl / (WATER_DENSITY * GYRE_DEPTH_M);
-            Row { cell: i as u32, pull, inv_sum, forcing }
+            Row { from, pull, inv_sum, forcing }
         })
         .collect();
-    // Planetary waves carry the signal westward: sweeping that way converges in few passes.
-    rows.sort_by(|a, b| {
-        mesh.lons[b.cell as usize].total_cmp(&mesh.lons[a.cell as usize]).then(a.cell.cmp(&b.cell))
-    });
-    let mut psi = vec![0.0f32; n];
+    let mut psi = vec![0.0f32; cells.len() + 1];
     for _ in 0..GYRE_SWEEPS {
-        for row in &rows {
-            let sum: f32 = row.pull.iter().map(|&(j, a)| a * psi[j as usize]).sum();
-            let i = row.cell as usize;
-            psi[i] += OVER_RELAXATION * ((sum - row.forcing) * row.inv_sum - psi[i]);
+        for (k, row) in rows.iter().enumerate() {
+            let sum: f32 = row.from.iter().zip(&row.pull).map(|(&j, &a)| a * psi[j as usize]).sum();
+            psi[k] += OVER_RELAXATION * ((sum - row.forcing) * row.inv_sum - psi[k]);
         }
     }
+    let psi: Vec<f32> = (0..n as u32).into_par_iter().map(|i| psi[number(i) as usize]).collect();
 
     // ---- Surface current: gyre + direct wind drift ----
     let (current, upwelling): (Vec<Vec3>, Vec<f32>) = (0..n)
@@ -172,7 +175,7 @@ pub fn run_ocean(
             let lat_deg = lat.to_degrees();
             let (mut sxx, mut syy, mut sxy, mut sx, mut sy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
             let mut to_land = (0.0f32, 0.0f32);
-            for l in &links[i] {
+            for l in links(i) {
                 let j = l.cell as usize;
                 let df = psi[j] - psi[i];
                 sxx += l.dx * l.dx;
@@ -226,45 +229,49 @@ pub fn run_ocean(
         .unzip();
 
     // ---- 3. Heat transport ----
-    let rest: Vec<f32> = (0..n).into_par_iter().map(|i| if is_sea(i) { rest_c(i) } else { 0.0 }).collect();
-    let inflow: Vec<Vec<(u32, f32)>> = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let rest: Vec<f32> = cells.par_iter().map(|&i| rest_c(i as usize)).collect();
+    /// What reaches a cell, its neighbors being known by their numbers: missing ones bring nothing.
+    struct Inflow {
+        from: [u32; 6],
+        rates: [f32; 6],
+        /// Sum of all rates, and the heat that comes from the air & the depths
+        rate: f32,
+        heat: f32,
+    }
+    let inflow: Vec<Inflow> = cells
+        .par_iter()
+        .zip(&rest)
+        .enumerate()
+        .map(|(own, (&i, &rest))| {
+            let i = i as usize;
             let (east, north) = mesh.positions[i].tangent_basis();
-            let k = links[i].len() as f32;
-            links[i]
-                .iter()
-                .filter(|l| is_sea(l.cell as usize))
-                .map(|l| {
-                    let mean = (current[i] + current[l.cell as usize]) * 0.5;
-                    let toward = -(mean.dot(east) * l.dx + mean.dot(north) * l.dy) / l.dist;
-                    let rate = toward.max(0.0) * 4.0 / (k * l.dist) + EDDY_MIXING * 4.0 / (k * l.dist * l.dist);
-                    (l.cell, rate)
-                })
-                .collect()
+            let deep = if rest > 4.0 { 4.0 + 0.45 * (rest - 4.0) } else { rest };
+            let rising = upwelling[i] * UPWELLING_RATE;
+            let mut flow = Inflow { from: [own as u32; 6], rates: [0.0; 6], rate: AIR_RESTORING + rising, heat: AIR_RESTORING * rest + rising * deep };
+            let k = links(i).len() as f32;
+            for (at, l) in links(i).iter().filter(|l| is_sea(l.cell as usize)).enumerate() {
+                let mean = (current[i] + current[l.cell as usize]) * 0.5;
+                let toward = -(mean.dot(east) * l.dx + mean.dot(north) * l.dy) / l.dist;
+                let rate = toward.max(0.0) * 4.0 / (k * l.dist) + EDDY_MIXING * 4.0 / (k * l.dist * l.dist);
+                (flow.from[at], flow.rates[at]) = (number(l.cell), rate);
+                flow.rate += rate;
+            }
+            flow
         })
         .collect();
     let mut temp = rest.clone();
     let mut next = temp.clone();
-    for _ in 0..HEAT_SWEEPS {
-        next.par_iter_mut().enumerate().for_each(|(i, out)| {
-            if !is_sea(i) {
-                return;
-            }
-            let deep = if rest[i] > 4.0 { 4.0 + 0.45 * (rest[i] - 4.0) } else { rest[i] };
-            let rising = upwelling[i] * UPWELLING_RATE;
-            let mut rate = AIR_RESTORING + rising;
-            let mut heat = AIR_RESTORING * rest[i] + rising * deep;
-            for &(j, r) in &inflow[i] {
-                rate += r;
-                heat += r * temp[j as usize];
-            }
-            *out = heat / rate;
-        });
-        std::mem::swap(&mut temp, &mut next);
-    }
-    let heat_anomaly_c =
-        (0..n).map(|i| if is_sea(i) { (temp[i] - rest[i]).clamp(-12.0, 14.0) } else { 0.0 }).collect();
+    // On a thread of the pool, each pass follows the one before at once.
+    rayon::scope(|_| {
+        for _ in 0..HEAT_SWEEPS {
+            next.par_iter_mut().zip(&inflow).for_each(|(out, flow)| {
+                *out = flow.from.iter().zip(&flow.rates).fold(flow.heat, |heat, (&j, r)| heat + r * temp[j as usize]) / flow.rate;
+            });
+            std::mem::swap(&mut temp, &mut next);
+        }
+    });
+    let anomaly = |k: usize| (temp[k] - rest[k]).clamp(-12.0, 14.0);
+    let heat_anomaly_c = (0..n as u32).into_par_iter().map(|i| if number(i) == ashore { 0.0 } else { anomaly(number(i) as usize) }).collect();
 
     OceanState { current, heat_anomaly_c, upwelling }
 }

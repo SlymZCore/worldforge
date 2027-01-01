@@ -1,5 +1,5 @@
 use crate::math::Vec3;
-use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Geodesic icosahedral spherical mesh stored in Structure-of-Arrays (SoA) layout.
 /// Zero polar distortion, quasi-uniform cell areas, and compact CSR neighbor adjacency.
@@ -34,6 +34,32 @@ const FACES: [[u32; 3]; 20] = [
 ];
 /// In how many pieces the finest level cuts the edges of the one before.
 pub const FINE_CUTS: u32 = 6;
+/// Cells that a thread takes care of at once.
+pub const RUN: usize = 4096;
+
+/// Does `work` on every item, from all cores.
+pub fn share_out<I: Iterator<Item: Send> + Send>(items: I, work: impl Fn(I::Item) + Sync) {
+    let items = Mutex::new(items);
+    let next = || items.lock().unwrap().next();
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            s.spawn(|| while let Some(item) = next() { work(item) });
+        }
+    });
+}
+
+fn lats_lons(positions: &[Vec3]) -> (Vec<f32>, Vec<f32>) {
+    let (mut lats, mut lons) = (vec![0.0f32; positions.len()], vec![0.0f32; positions.len()]);
+    share_out(positions.chunks(RUN).zip(lats.chunks_mut(RUN).zip(lons.chunks_mut(RUN))), |(positions, (lats, lons))| {
+        positions.iter().zip(lats.iter_mut().zip(lons)).for_each(|(p, (lat, lon))| (*lat, *lon) = p.to_lat_lon());
+    });
+    (lats, lons)
+}
+
+/// Place of `v` in a list whose end is filled with `u32::MAX`, or the first free one.
+fn slot<const K: usize>(list: &[u32; K], v: u32) -> usize {
+    list.iter().position(|&own| own == v || own == u32::MAX).unwrap()
+}
 
 impl SphereMesh {
     /// Generates a geodesic icosahedron subdivided `subdivision` times.
@@ -67,20 +93,18 @@ impl SphereMesh {
         let mut triangles: Vec<[u32; 3]> = FACES.to_vec();
 
         for _ in 0..subdivision {
-            let mut midpoint_cache: HashMap<(u32, u32), u32> =
-                HashMap::with_capacity(triangles.len() * 2);
+            // Middles of the edges, at their lower end beside the other one: a cell has six neighbors at most.
+            let mut middles = vec![([u32::MAX; 6], [0u32; 6]); positions.len()];
             let mut next_tris = Vec::with_capacity(triangles.len() * 4);
 
             let mut get_mid = |a: u32, b: u32, pos: &mut Vec<Vec3>| -> u32 {
-                let key = if a < b { (a, b) } else { (b, a) };
-                if let Some(&idx) = midpoint_cache.get(&key) {
-                    return idx;
+                let (ends, middles) = &mut middles[a.min(b) as usize];
+                let at = slot(ends, a.max(b));
+                if ends[at] == u32::MAX {
+                    (ends[at], middles[at]) = (a.max(b), pos.len() as u32);
+                    pos.push((pos[a as usize] + pos[b as usize]).normalize());
                 }
-                let mid = (pos[a as usize] + pos[b as usize]).normalize();
-                let idx = pos.len() as u32;
-                pos.push(mid);
-                midpoint_cache.insert(key, idx);
-                idx
+                middles[at]
             };
 
             for &[a, b, c] in &triangles {
@@ -108,23 +132,18 @@ impl SphereMesh {
         }
 
         let n = positions.len();
-        let mut lats = Vec::with_capacity(n);
-        let mut lons = Vec::with_capacity(n);
-        for &p in &positions {
-            let (lat, lon) = p.to_lat_lon();
-            lats.push(lat);
-            lons.push(lon);
-        }
+        let (lats, lons) = lats_lons(&positions);
 
         // Build adjacency list, incident triangle list, & approximate dual-cell areas.
-        let mut adj: Vec<Vec<u32>> = vec![Vec::with_capacity(6); n];
-        let mut inc_tris: Vec<Vec<u32>> = vec![Vec::with_capacity(6); n];
+        let mut adj = vec![[u32::MAX; 6]; n];
+        let mut inc_tris = adj.clone();
         let mut areas = vec![0.0f32; n];
         for (ti, &[a, b, c]) in triangles.iter().enumerate() {
             let ti_u32 = ti as u32;
-            inc_tris[a as usize].push(ti_u32);
-            inc_tris[b as usize].push(ti_u32);
-            inc_tris[c as usize].push(ti_u32);
+            for i in [a, b, c] {
+                let list = &mut inc_tris[i as usize];
+                list[slot(list, ti_u32)] = ti_u32;
+            }
 
             let pa = positions[a as usize];
             let pb = positions[b as usize];
@@ -139,47 +158,35 @@ impl SphereMesh {
             let pairs = [(a, b), (b, c), (c, a)];
             for (u, v) in pairs {
                 let lu = &mut adj[u as usize];
-                if !lu.contains(&v) {
-                    lu.push(v);
-                }
+                lu[slot(lu, v)] = v;
                 let lv = &mut adj[v as usize];
-                if !lv.contains(&u) {
-                    lv.push(u);
-                }
+                lv[slot(lv, u)] = u;
             }
         }
 
         // Pack into CSR format and compute average edge angle.
-        let mut neighbor_offsets = Vec::with_capacity(n + 1);
-        let mut neighbors = Vec::with_capacity(n * 6);
-        let mut edge_sum = 0.0f64;
-        let mut edge_count = 0u64;
-
-        for (u, list) in adj.into_iter().enumerate() {
-            neighbor_offsets.push(neighbors.len() as u32);
-            let pu = positions[u];
-            for v in list {
-                let dot = pu.dot(positions[v as usize]).clamp(-1.0, 1.0);
-                edge_sum += (dot as f64).acos();
-                edge_count += 1;
-                neighbors.push(v);
+        let mut angles = vec![[0.0f64; 6]; n];
+        share_out(angles.chunks_mut(RUN).zip(adj.chunks(RUN)).zip(positions.chunks(RUN)), |((angles, adj), own)| {
+            for ((angles, list), pu) in angles.iter_mut().zip(adj).zip(own) {
+                for (angle, &v) in angles.iter_mut().zip(list).filter(|(_, &v)| v != u32::MAX) {
+                    *angle = (pu.dot(positions[v as usize]).clamp(-1.0, 1.0) as f64).acos();
+                }
             }
-        }
-        neighbor_offsets.push(neighbors.len() as u32);
-
-        let mut vertex_tri_offsets = Vec::with_capacity(n + 1);
-        let mut vertex_tris = Vec::with_capacity(n * 6);
-        for list in inc_tris {
-            vertex_tri_offsets.push(vertex_tris.len() as u32);
-            vertex_tris.extend(list);
-        }
-        vertex_tri_offsets.push(vertex_tris.len() as u32);
-
-        let avg_edge_rad = if edge_count > 0 {
-            (edge_sum / edge_count as f64) as f32
-        } else {
-            0.1
+        });
+        let pack = |lists: &[[u32; 6]]| {
+            let (mut offsets, mut all) = (Vec::with_capacity(n + 1), Vec::with_capacity(n * 6));
+            offsets.push(0);
+            for list in lists {
+                all.extend(list.iter().filter(|&&v| v != u32::MAX));
+                offsets.push(all.len() as u32);
+            }
+            (offsets, all)
         };
+        let (neighbor_offsets, neighbors) = pack(&adj);
+        let (vertex_tri_offsets, vertex_tris) = pack(&inc_tris);
+        // The angle of a missing neighbor is 0.
+        let edge_sum = angles.iter().flatten().fold(0.0f64, |sum, a| sum + a);
+        let avg_edge_rad = (edge_sum / neighbors.len() as f64) as f32;
 
         Self {
             subdivision,
@@ -226,73 +233,114 @@ impl SphereMesh {
             (old + number[at] as usize * (k - 1) + step - 1) as u32
         };
 
-        let mut positions = Vec::with_capacity(n);
-        positions.extend_from_slice(&self.positions);
         let share = 1.0 / k as f32;
-        for &(a, b) in &ends {
-            let (a, b) = (self.positions[a], self.positions[b]);
-            positions.extend((1..k).map(|s| (a * ((k - s) as f32 * share) + b * (s as f32 * share)).normalize()));
-        }
-        for tri in &self.triangles {
-            let [a, b, c] = tri.map(|i| self.positions[i as usize]);
-            for i in 1..k - 1 {
-                positions.extend((1..k - i).map(|j| (a * ((k - i - j) as f32 * share) + b * (i as f32 * share) + c * (j as f32 * share)).normalize()));
-            }
-        }
-
-        // Each triangle is cut in rows; `(i, j)` counts the steps from its first corner towards the two others.
-        let mut triangles = Vec::with_capacity(faces * k * k);
-        let mut grid = vec![0u32; (k + 1) * (k + 1)];
-        for (f, &[a, b, c]) in self.triangles.iter().enumerate() {
-            let at = |i: usize, j: usize| i * (k + 1) + j;
-            let first = old + edges * (k - 1) + f * inner;
-            let mut next = first as u32;
-            for i in 1..k - 1 {
-                for j in 1..k - i {
-                    grid[at(i, j)] = next;
-                    next += 1;
+        let mut positions = vec![Vec3::ZERO; n];
+        let (corners, others) = positions.split_at_mut(old);
+        corners.copy_from_slice(&self.positions);
+        let (sides, middles) = others.split_at_mut(edges * (k - 1));
+        share_out(sides.chunks_mut(RUN * (k - 1)).zip(ends.chunks(RUN)), |(cells, ends)| {
+            for (cells, &(a, b)) in cells.chunks_exact_mut(k - 1).zip(ends) {
+                let (a, b) = (self.positions[a], self.positions[b]);
+                for (cell, s) in cells.iter_mut().zip(1..) {
+                    *cell = (a * ((k - s) as f32 * share) + b * (s as f32 * share)).normalize();
                 }
             }
-            for s in 0..=k {
-                grid[at(s, 0)] = along(a, b, s);
-                grid[at(0, s)] = along(a, c, s);
-                grid[at(k - s, s)] = along(b, c, s);
+        });
+        // Each triangle is cut in rows; `(i, j)` counts the steps from its first corner towards the two others.
+        let places: Vec<(usize, usize)> = (1..k - 1).flat_map(|i| (1..k - i).map(move |j| (i, j))).collect();
+        share_out(middles.chunks_mut(RUN * inner.max(1)).zip(self.triangles.chunks(RUN)), |(cells, tris)| {
+            for (cells, tri) in cells.chunks_exact_mut(inner.max(1)).zip(tris) {
+                let [a, b, c] = tri.map(|i| self.positions[i as usize]);
+                for (cell, &(i, j)) in cells.iter_mut().zip(&places) {
+                    *cell = (a * ((k - i - j) as f32 * share) + b * (i as f32 * share) + c * (j as f32 * share)).normalize();
+                }
             }
-            for i in 0..k {
-                for j in 0..k - i {
-                    triangles.push([grid[at(i, j)], grid[at(i + 1, j)], grid[at(i, j + 1)]]);
-                    if i + j + 1 < k {
-                        triangles.push([grid[at(i + 1, j)], grid[at(i + 1, j + 1)], grid[at(i, j + 1)]]);
+        });
+
+        let at = |i: usize, j: usize| i * (k + 1) + j;
+        let mut pieces = Vec::with_capacity(k * k);
+        for i in 0..k {
+            for j in 0..k - i {
+                pieces.push([at(i, j), at(i + 1, j), at(i, j + 1)]);
+                if i + j + 1 < k {
+                    pieces.push([at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+                }
+            }
+        }
+        let (mut triangles, mut lengths) = (vec![[0u32; 3]; faces * k * k], vec![0.0f64; faces]);
+        share_out(triangles.chunks_mut(RUN * k * k).zip(lengths.chunks_mut(RUN)).enumerate(), |(run, (triangles, lengths))| {
+            let mut grid = vec![0u32; (k + 1) * (k + 1)];
+            for (own, (triangles, length)) in triangles.chunks_exact_mut(k * k).zip(lengths).enumerate() {
+                let f = run * RUN + own;
+                let [a, b, c] = self.triangles[f];
+                for (&(i, j), cell) in places.iter().zip(old + edges * (k - 1) + f * inner..) {
+                    grid[at(i, j)] = cell as u32;
+                }
+                for s in 0..=k {
+                    grid[at(s, 0)] = along(a, b, s);
+                    grid[at(0, s)] = along(a, c, s);
+                    grid[at(k - s, s)] = along(b, c, s);
+                }
+                for (tri, piece) in triangles.iter_mut().zip(&pieces) {
+                    *tri = piece.map(|p| grid[p]);
+                    *length += f64::from((positions[tri[1] as usize] - positions[tri[0] as usize]).length());
+                }
+            }
+        });
+
+        // Triangles around each place of `grid` in order, each with the corner that lies there
+        let mut around = vec![Vec::new(); (k + 1) * (k + 1)];
+        for (t, piece) in pieces.iter().enumerate() {
+            (0..3).for_each(|s| around[piece[s]].push((t, s)));
+        }
+        // Calls `f` for those around a cell, in order too.
+        let visit = |cell: usize, f: &mut dyn FnMut(usize, usize)| {
+            let mut in_face = |face: usize, place: usize| around[place].iter().for_each(|&(t, s)| f(face * k * k + t, s));
+            let incident = |a: usize| &self.vertex_tris[self.vertex_tri_offsets[a] as usize..self.vertex_tri_offsets[a + 1] as usize];
+            let corner = |face: u32, a: usize| self.triangles[face as usize].iter().position(|&c| c as usize == a);
+            let place = [(0, 0), (k, 0), (0, k)];
+            if let Some(middle) = cell.checked_sub(old + edges * (k - 1)) {
+                let (i, j) = places[middle % inner];
+                in_face(middle / inner, at(i, j));
+            } else if let Some(side) = cell.checked_sub(old) {
+                let ((a, b), s) = (ends[side / (k - 1)], side % (k - 1) + 1);
+                for &face in incident(a) {
+                    if let Some(to) = corner(face, b) {
+                        let (from, to) = (place[corner(face, a).unwrap()], place[to]);
+                        in_face(face as usize, at((from.0 * (k - s) + to.0 * s) / k, (from.1 * (k - s) + to.1 * s) / k));
                     }
                 }
+            } else {
+                for &face in incident(cell) {
+                    let (i, j) = place[corner(face, cell).unwrap()];
+                    in_face(face as usize, at(i, j));
+                }
             }
-        }
-
+        };
         // All cells have six neighbors, but the 12 corners of the icosahedron.
         let start = |i: usize| if i < 12 { 5 * i } else { 6 * i - 12 };
-        let mut filled = vec![0u8; n];
-        let mut neighbors = vec![0u32; start(n)];
-        let mut vertex_tris = vec![0u32; start(n)];
-        let mut areas = vec![0.0f32; n];
-        let mut length = 0.0f64;
-        for (t, tri) in triangles.iter().enumerate() {
-            let [a, b, c] = tri.map(|i| positions[i as usize]);
-            let third = 0.5 * (b - a).cross(c - a).length() / 3.0;
-            length += f64::from((b - a).length());
-            for s in 0..3 {
-                let i = tri[s] as usize;
-                let at = start(i) + filled[i] as usize;
-                filled[i] += 1;
-                // Around a cell, each triangle has one neighbor that the previous one does not.
-                (neighbors[at], vertex_tris[at]) = (tri[(s + 1) % 3], t as u32);
-                areas[i] += third;
-            }
-        }
-        let (lats, lons) = positions.iter().map(|p| p.to_lat_lon()).unzip();
         let offsets: Vec<u32> = (0..=n).map(|i| start(i) as u32).collect();
+        let (mut neighbors, mut vertex_tris, mut areas) = (vec![0u32; start(n)], vec![0u32; start(n)], vec![0.0f32; n]);
+        let fill = |(cell, ((neighbors, tris), area)): (usize, ((&mut [u32], &mut [u32]), &mut f32))| {
+            let mut slots = neighbors.iter_mut().zip(tris);
+            visit(cell, &mut |t, s| {
+                let tri = triangles[t];
+                let [a, b, c] = tri.map(|i| positions[i as usize]);
+                // Around a cell, each triangle has one neighbor that the previous one does not.
+                let (nb, own) = slots.next().unwrap();
+                (*nb, *own) = (tri[(s + 1) % 3], t as u32);
+                *area += 0.5 * (b - a).cross(c - a).length() / 3.0;
+            });
+        };
+        let ((nbs, nbs_6), (tris, tris_6), (own, own_6)) = (neighbors.split_at_mut(60), vertex_tris.split_at_mut(60), areas.split_at_mut(12));
+        (0..).zip(nbs.chunks_mut(5).zip(tris.chunks_mut(5)).zip(own)).for_each(fill);
+        share_out((12..).step_by(RUN).zip(nbs_6.chunks_mut(6 * RUN).zip(tris_6.chunks_mut(6 * RUN)).zip(own_6.chunks_mut(RUN))), |(first, ((nbs, tris), own))| {
+            (first..).zip(nbs.chunks_mut(6).zip(tris.chunks_mut(6)).zip(own)).for_each(fill);
+        });
+        let (lats, lons) = lats_lons(&positions);
         Self {
             subdivision: self.subdivision + 1,
-            avg_edge_rad: (length / triangles.len() as f64) as f32,
+            avg_edge_rad: (lengths.iter().sum::<f64>() / triangles.len() as f64) as f32,
             positions,
             lats,
             lons,
@@ -312,9 +360,12 @@ impl SphereMesh {
 
     #[inline]
     pub fn neighbors_of(&self, idx: usize) -> &[u32] {
-        let start = self.neighbor_offsets[idx] as usize;
-        let end = self.neighbor_offsets[idx + 1] as usize;
-        &self.neighbors[start..end]
+        // Part of a mesh, as erosion makes: its cells have as many neighbors as were kept.
+        if self.vertex_tris.is_empty() {
+            return &self.neighbors[self.neighbor_offsets[idx] as usize..self.neighbor_offsets[idx + 1] as usize];
+        }
+        // As in `neighbor_offsets`, without a wait for memory: only the 12 corners of the icosahedron have five.
+        if idx < 12 { &self.neighbors[5 * idx..][..5] } else { &self.neighbors[6 * idx - 12..][..6] }
     }
 
     /// Fast greedy walk on the convex spherical mesh starting from `hint`.
@@ -521,6 +572,27 @@ mod tests {
             let (near, weights) = mesh.sample_weights_from(dir, mesh.nearest_cell(dir));
             let found = weights.iter().fold(Vec3::ZERO, |sum, &(i, w)| sum + mesh.positions[i] * w).normalize();
             assert!((found - dir).length() < 2e-3 * mesh.avg_edge_rad && weights.iter().any(|w| w.0 == near), "{dir:?}: {found:?}");
+        }
+    }
+
+    /// What surrounds cells is filled from many threads, but as if triangles came one after the other.
+    #[test]
+    fn cells_know_their_triangles_in_order() {
+        for (level, k) in [(3, 2), (2, 3), (4, FINE_CUTS)] {
+            let mesh = SphereMesh::generate(level).cut(k);
+            let (mut nbs, mut tris, mut areas, mut length) = (vec![Vec::new(); mesh.cell_count()], vec![Vec::new(); mesh.cell_count()], vec![0.0f32; mesh.cell_count()], 0.0f64);
+            for (t, tri) in mesh.triangles.iter().enumerate() {
+                let [a, b, c] = tri.map(|i| mesh.positions[i as usize]);
+                length += f64::from((b - a).length());
+                for s in 0..3 {
+                    nbs[tri[s] as usize].push(tri[(s + 1) % 3]);
+                    tris[tri[s] as usize].push(t as u32);
+                    areas[tri[s] as usize] += 0.5 * (b - a).cross(c - a).length() / 3.0;
+                }
+            }
+            assert!(mesh.areas == areas && mesh.avg_edge_rad == (length / mesh.triangles.len() as f64) as f32);
+            assert!(mesh.neighbors == nbs.concat() && mesh.vertex_tris == tris.concat());
+            assert!((0..nbs.len()).all(|i| mesh.neighbors_of(i) == nbs[i]) && mesh.vertex_tri_offsets == mesh.neighbor_offsets);
         }
     }
 

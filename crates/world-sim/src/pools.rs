@@ -4,9 +4,11 @@
 //! cell wide can end up closed there, and hollows of the noise can lie below the sea behind the shore: salt water &
 //! corals would stand in the middle of the land. This finds such waters, on a grid finer than the cells.
 
+use crate::lakes::zeros;
 use crate::mouths::Coast;
 use crate::refine::BROAD_RAD;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use world_core::math::{smoothstep, Vec3};
 use world_core::{SphereMesh, WorldParams};
 
@@ -136,8 +138,8 @@ struct Found {
     wet: Vec<bool>,
     /// Cell of each point.
     near: Vec<u32>,
-    /// Pool in which each sea cell lies, if it has no other water: one of its points, or `u32::MAX`.
-    pool_of: Vec<u32>,
+    /// Whether each sea cell has no other water than that.
+    cut_off: Vec<bool>,
 }
 
 impl Found {
@@ -152,13 +154,32 @@ impl Found {
     }
 }
 
-/// First point of the water that `k` belongs to, shortening the way there.
-fn root(parent: &mut [u32], mut k: u32) -> u32 {
-    while parent[k as usize] != k {
-        parent[k as usize] = parent[parent[k as usize] as usize];
-        k = parent[k as usize];
+/// First point of the water that `k` belongs to, shortening the way there. Several threads may look for it at once: points
+/// only ever lead to earlier ones.
+fn root(parent: &[AtomicU32], mut k: u32) -> u32 {
+    loop {
+        let up = parent[k as usize].load(Relaxed);
+        if up == k {
+            return k;
+        }
+        let above = parent[up as usize].load(Relaxed);
+        if above != up {
+            parent[k as usize].store(above, Relaxed);
+        }
+        k = above;
     }
-    k
+}
+
+/// Makes one water of those of two points.
+fn join(parent: &[AtomicU32], a: usize, b: usize) {
+    let (mut a, mut b) = (a as u32, b as u32);
+    loop {
+        (a, b) = (root(parent, a), root(parent, b));
+        // It may have been joined to another one meanwhile.
+        if a == b || parent[a.max(b) as usize].compare_exchange(a.max(b), a.min(b), Relaxed, Relaxed).is_ok() {
+            return;
+        }
+    }
 }
 
 fn find(mesh: &SphereMesh, h: &[f32], coast: &Coast) -> Found {
@@ -171,16 +192,31 @@ fn find(mesh: &SphereMesh, h: &[f32], coast: &Coast) -> Found {
     // Blocks that a cell of a coast may reach, with the brim that is raised around hollows
     let margin = (1.3 * mesh.avg_edge_rad * 0.5 * side as f32 * 1.7) as i32 + i32::from(BRIM) + 1;
     let margin = margin.min(BLOCK as i32); // further apart, the points below would step over a block
-    let mut coastal = vec![false; grid.blocks()];
-    for i in (0..h.len()).filter(|&i| mixed[i]) {
+    let coastal: Vec<AtomicBool> = zeros(grid.blocks());
+    (0..h.len()).into_par_iter().filter(|&i| mixed[i]).for_each(|i| {
         let (face, x, y) = grid.locate(mesh.positions[i]);
         for (dx, dy) in [(-margin, -margin), (0, -margin), (margin, -margin), (-margin, 0), (0, 0), (margin, 0), (-margin, margin), (0, margin), (margin, margin)] {
             let (face, x, y) = grid.locate(grid.dir(face, x as i32 + dx, y as i32 + dy));
-            coastal[grid.at(face, x.round() as usize, y.round() as usize).0] = true;
+            coastal[grid.at(face, x.round() as usize, y.round() as usize).0].store(true, Relaxed);
         }
-    }
+    });
+    let mut coastal: Vec<bool> = coastal.into_iter().map(AtomicBool::into_inner).collect();
+    // The other blocks hold only land or only water: any of their cells tells which.
+    const UNSEEN: u8 = 2;
+    let sea: Vec<AtomicU8> = coastal.par_iter().map(|_| AtomicU8::new(UNSEEN)).collect();
+    (0..h.len()).into_par_iter().for_each(|i| {
+        let (face, x, y) = grid.locate(mesh.positions[i]);
+        let sea = &sea[grid.at(face, x as usize, y as usize).0];
+        if sea.load(Relaxed) == UNSEEN {
+            sea.store((h[i] <= 0.0) as u8, Relaxed);
+        }
+    });
+    let sea: Vec<bool> = sea.into_par_iter().enumerate().map(|(b, sea)| match sea.into_inner() {
+        UNSEEN => h[mesh.nearest_cell(grid.dir_in(b, AREA / 2 + BLOCK / 2))] <= 0.0,
+        sea => sea == 1,
+    }).collect();
     loop {
-        let found = look(mesh, h, coast, grid, &mixed, &coastal);
+        let found = look(mesh, h, coast, grid, &mixed, &coastal, &sea);
         match found {
             Ok(found) => return found,
             // Whole blocks of a sea that is not the ocean
@@ -190,38 +226,38 @@ fn find(mesh: &SphereMesh, h: &[f32], coast: &Coast) -> Found {
 }
 
 /// `find`, or blocks that must be looked at point by point too.
-fn look(mesh: &SphereMesh, h: &[f32], coast: &Coast, grid: Grid, mixed: &[bool], coastal: &[bool]) -> Result<Found, Vec<usize>> {
+fn look(mesh: &SphereMesh, h: &[f32], coast: &Coast, grid: Grid, mixed: &[bool], coastal: &[bool], sea: &[bool]) -> Result<Found, Vec<usize>> {
     let listed: Vec<u32> = (0..grid.blocks() as u32).filter(|&b| coastal[b as usize]).collect();
     let mut number = vec![PLAIN; grid.blocks()];
     listed.iter().enumerate().for_each(|(n, &b)| number[b as usize] = n as u32);
-    let (wet, near): (Vec<bool>, Vec<u32>) = listed
+    let (wet, near): (Vec<[bool; AREA]>, Vec<[u32; AREA]>) = listed
         .par_iter()
-        .flat_map_iter(|&block| {
-            let mut near = mesh.nearest_cell(grid.dir_in(block as usize, 0));
-            (0..AREA).map(move |at| {
+        .map(|&block| {
+            let mut last = mesh.nearest_cell(grid.dir_in(block as usize, 0));
+            let (mut wet, mut near) = ([false; AREA], [0; AREA]);
+            for at in 0..AREA {
                 let dir = grid.dir_in(block as usize, at);
-                near = mesh.nearest_cell_from(dir, near);
-                (if mixed[near] { coast.ground_m(mesh, dir, near) <= 0.0 } else { h[near] <= 0.0 }, near as u32)
-            })
+                last = mesh.nearest_cell_from(dir, last);
+                wet[at] = if mixed[last] { coast.ground_m(mesh, dir, last) <= 0.0 } else { h[last] <= 0.0 };
+                near[at] = last as u32;
+            }
+            (wet, near)
         })
         .unzip();
-    // The others hold only land or only water.
-    let sea: Vec<bool> = (0..grid.blocks()).into_par_iter().map(|b| !coastal[b] && h[mesh.nearest_cell(grid.dir_in(b, AREA / 2 + BLOCK / 2))] <= 0.0).collect();
+    let (wet, near) = (wet.into_flattened(), near.into_flattened());
+    let sea: Vec<bool> = sea.iter().zip(coastal).map(|(&sea, &coastal)| sea && !coastal).collect();
 
     // Joins each point of water to those next to it; the smallest index stands for the whole. Then come the blocks of
     // open sea, each as one point.
     let points = wet.len();
-    let mut parent: Vec<u32> = (0..(points + grid.blocks()) as u32).collect();
+    let parent: Vec<AtomicU32> = (0..(points + grid.blocks()) as u32).into_par_iter().map(AtomicU32::new).collect();
     let water = |(block, at): (usize, usize)| match number[block] {
         PLAIN => sea[block].then_some(points + block),
         n => Some(n as usize * AREA + at).filter(|&k| wet[k]),
     };
-    let mut join = |a: usize, b: usize| {
-        let (a, b) = (root(&mut parent, a as u32), root(&mut parent, b as u32));
-        parent[a.max(b) as usize] = a.min(b);
-    };
+    let join = |a: usize, b: usize| join(&parent, a, b);
     let rim = |at: usize| [at % BLOCK, at / BLOCK].iter().any(|v| [0, BLOCK - 1].contains(v));
-    for k in (0..points).filter(|&k| wet[k]) {
+    (0..points).into_par_iter().filter(|&k| wet[k]).for_each(|k| {
         let here = (listed[k / AREA] as usize, k % AREA);
         // Half of the ways are enough, but on the edges of a block.
         for &way in &AROUND[..if rim(here.1) { 8 } else { 4 }] {
@@ -229,8 +265,17 @@ fn look(mesh: &SphereMesh, h: &[f32], coast: &Coast, grid: Grid, mixed: &[bool],
                 join(k, to);
             }
         }
-    }
-    for block in (0..grid.blocks()).filter(|&b| sea[b]) {
+    });
+    let row = grid.row();
+    (0..grid.blocks()).into_par_iter().filter(|&b| sea[b]).for_each(|block| {
+        if [block % row, block / row % row].iter().all(|v| (1..row - 1).contains(v)) {
+            let around = AROUND.map(|(dx, dy)| (block as i32 + dy * row as i32 + dx) as usize);
+            if around.iter().all(|&b| number[b] == PLAIN) {
+                // Far from any coast, open waters meet whole.
+                around.into_iter().filter(|&b| sea[b]).for_each(|b| join(points + block, points + b));
+                return;
+            }
+        }
         for at in (0..AREA).filter(|&at| rim(at)) {
             for way in &AROUND[..] {
                 if let Some(to) = water(grid.beside((block, at), *way)).filter(|&to| to != points + block) {
@@ -238,33 +283,30 @@ fn look(mesh: &SphereMesh, h: &[f32], coast: &Coast, grid: Grid, mixed: &[bool],
                 }
             }
         }
-    }
-    let mut area = vec![0.0f32; parent.len()];
-    let roots: Vec<u32> = (0..parent.len()).map(|k| if if k < points { wet[k] } else { sea[k - points] } { root(&mut parent, k as u32) } else { u32::MAX }).collect();
+    });
+    let is_water = |k: usize| if k < points { wet[k] } else { sea[k - points] };
+    let roots: Vec<u32> = (0..parent.len()).into_par_iter().map(|k| if is_water(k) { root(&parent, k as u32) } else { u32::MAX }).collect();
+    let mut area = vec![0.0f32; roots.len()];
     for (k, &r) in roots.iter().enumerate().filter(|(_, &r)| r != u32::MAX) {
-        area[r as usize] += if k < points { grid.area((listed[k / AREA] as usize, k % AREA)) } else { AREA as f32 * grid.area((k - points, AREA / 2 + BLOCK / 2)) };
+        // That of the ocean does not matter.
+        if area[r as usize] < OWN_SEA {
+            area[r as usize] += if k < points { grid.area((listed[k / AREA] as usize, k % AREA)) } else { AREA as f32 * grid.area((k - points, AREA / 2 + BLOCK / 2)) };
+        }
     }
     let closed = |k: usize| roots[k] != u32::MAX && area[roots[k] as usize] < OWN_SEA;
     let unseen: Vec<usize> = (0..grid.blocks()).filter(|&b| closed(points + b)).collect();
     if !unseen.is_empty() {
         return Err(unseen);
     }
-    let pool: Vec<bool> = (0..points).map(closed).collect();
+    let pool: Vec<bool> = (0..points).into_par_iter().map(closed).collect();
 
-    let mut pool_of = vec![u32::MAX; h.len()];
-    let mut open = vec![false; h.len()];
-    for k in (0..points).filter(|&k| wet[k] && h[near[k] as usize] <= 0.0) {
-        let i = near[k] as usize;
-        if pool[k] {
-            pool_of[i] = roots[k];
-        } else {
-            open[i] = true;
-        }
-    }
-    for i in (0..h.len()).filter(|&i| open[i]) {
-        pool_of[i] = u32::MAX;
-    }
-    Ok(Found { grid, number, listed, pool, wet, near, pool_of })
+    let (shut, open): (Vec<AtomicBool>, Vec<AtomicBool>) = (zeros(h.len()), zeros(h.len()));
+    (0..points).into_par_iter().filter(|&k| wet[k] && h[near[k] as usize] <= 0.0).for_each(|k| {
+        let seen = if pool[k] { &shut } else { &open };
+        seen[near[k] as usize].store(true, Relaxed);
+    });
+    let cut_off = shut.into_par_iter().zip(open).map(|(shut, open)| shut.into_inner() && !open.into_inner()).collect();
+    Ok(Found { grid, number, listed, pool, wet, near, cut_off })
 }
 
 /// Turns the gulfs that the drawn coast cuts off from the sea into low country: rivers fill them behind a bar of sand,
@@ -273,7 +315,7 @@ pub fn close_gulfs(mesh: &SphereMesh, params: &WorldParams, h: &mut [f32]) {
     // Closing one moves the coast around a little.
     for _ in 0..2 {
         let found = find(mesh, h, &Coast::new(mesh, h, params));
-        let shut = |i: usize| found.pool_of[i] != u32::MAX;
+        let shut = |i: usize| found.cut_off[i];
         let closed: Vec<(usize, f32)> = (0..h.len())
             .filter(|&i| shut(i))
             .map(|i| {
@@ -310,8 +352,8 @@ impl Pools {
 
     pub fn of(mesh: &SphereMesh, h: &[f32], coast: &Coast) -> Self {
         let found = find(mesh, h, coast);
+        let lagoon = &found.cut_off;
         let (grid, points) = (found.grid, found.wet.len());
-        let lagoon: Vec<bool> = found.pool_of.iter().map(|&p| p != u32::MAX).collect();
         let mut raise = vec![0u8; points];
         let mut brim: Vec<usize> = Vec::new();
         for k in (0..points).filter(|&k| found.pool[k]) {
@@ -348,7 +390,20 @@ impl Pools {
             number[found.listed[n] as usize] = (kept.len() / AREA) as u32;
             kept.extend_from_slice(block);
         }
-        Self { grid, number, raise: kept, lagoon }
+        Self { grid, number, raise: kept, lagoon: found.cut_off }
+    }
+
+    /// Cells where two of them do not raise the ground alike.
+    pub fn apart(&self, other: &Self, mesh: &SphereMesh) -> Vec<usize> {
+        let block = |p: &Self, b: usize| match p.number.get(b) {
+            None | Some(&PLAIN) => [0; AREA],
+            Some(&n) => std::array::from_fn(|at| p.raise[n as usize * AREA + at]),
+        };
+        let blocks = (0..self.grid.blocks()).into_par_iter().filter(|&b| [self, other].iter().any(|p| p.number.get(b).is_some_and(|&n| n != PLAIN)));
+        blocks.flat_map_iter(|b| {
+            let (own, its) = (block(self, b), block(other, b));
+            (0..AREA).filter(move |&at| own[at] != its[at]).map(move |at| mesh.nearest_cell(self.grid.dir_in(b, at)))
+        }).collect()
     }
 
     #[inline]
@@ -414,11 +469,27 @@ mod tests {
     }
 
     #[test]
+    fn waters_are_joined_on_all_threads() {
+        // Chains & meshes of points, and some left alone
+        let ties: Vec<(usize, usize)> = (0..40_000).map(|k| (k * 7919 % 50_000, (k * 104_729 + 13) % 50_000)).collect();
+        let parent: Vec<AtomicU32> = (0..50_000).map(AtomicU32::new).collect();
+        ties.par_iter().for_each(|&(a, b)| join(&parent, a, b));
+        let mut first: Vec<u32> = (0..50_000).collect();
+        while ties.iter().fold(false, |moved, &(a, b)| {
+            let low = first[a].min(first[b]);
+            let moves = first[a] != first[b];
+            (first[a], first[b]) = (low, low);
+            moved | moves
+        }) {}
+        assert!((0..50_000).all(|k| root(&parent, k) == first[k as usize]));
+    }
+
+    #[test]
     fn the_sea_does_not_stand_behind_the_coast() {
         for seed in ["terra-001", "gamma"] {
             let w = WorldPipeline::new().generate(WorldParams::from_preset("terrestre", seed));
             let (mesh, raw) = (&w.mesh, &w.raw_elevation.elevation_m);
-            let left = find(mesh, raw, &Coast::new(mesh, raw, &w.params)).pool_of.iter().filter(|&&p| p != u32::MAX).count();
+            let left = find(mesh, raw, &Coast::new(mesh, raw, &w.params)).cut_off.iter().filter(|&&cut| cut).count();
             assert!(left <= 3, "{seed}: {left} cells of gulfs without a strait");
 
             // Hollows of the noise are filled, but in the few lagoons that erosion closes.

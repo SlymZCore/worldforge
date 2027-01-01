@@ -1,8 +1,9 @@
 //! Tiles worked out by the graphics card (NVIDIA only), with the functions of `kernel.rs`.
 use super::kernel::*;
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
+use crate::blocks::Blocks;
 use crate::flora::{self, CoverGrid, Item, Node, Spot};
 use crate::light::{self, Heights};
 use crate::terrain::card::{self, Reading, Slope};
@@ -14,7 +15,10 @@ use std::ffi::{c_char, c_void, CString};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use world_sim::rivers::Rills;
+use std::any::Any;
+use world_core::{AtmoOceanState, ClimateState, ElevationState, ErosionTraces, HydroState, SphereMesh, TectonicState};
+use world_sim::{faults::FaultMap, geology::GeologyState, lakes::LakeMap, ocean::OceanState, surface::SurfaceState};
+use world_sim::rivers::{Rills, RiverNetwork};
 use crate::terrain::RillTable;
 
 // ---------------- Memory laid out for the card ----------------
@@ -24,12 +28,20 @@ use crate::terrain::RillTable;
 const BASE: usize = 0x6A5B_0200_0000;
 const BANK: usize = 1 << 32;
 const BANK_ROOM: usize = BANK - (64 << 20);
-/// The rivers of a world of 10 km take 3 to 6 GB.
+/// Much more than any part of a world takes: rivers of 10 km, the largest, about 1 GB without their main arrays.
 const ROOM: usize = 3 * BANK;
 const STEP: usize = 32 << 20;
-static USED: AtomicUsize = AtomicUsize::new(0);
-static READY: AtomicUsize = AtomicUsize::new(0);
+/// Where something is laid out, `ROOM` after the previous one: bytes used & ready, and the lock held meanwhile.
+struct Site {
+    used: AtomicUsize,
+    ready: AtomicUsize,
+    laying: Mutex<()>,
+}
+/// The second one is for what is sent ahead, which takes long: neither tiles nor strokes wait for it.
+static SITES: [Site; 2] = [const { Site { used: AtomicUsize::new(0), ready: AtomicUsize::new(0), laying: Mutex::new(()) } }; 2];
 thread_local!(static INSIDE: Cell<bool> = const { Cell::new(false) });
+// Number of the site of this thread
+thread_local!(static SITE: Cell<usize> = const { Cell::new(0) });
 
 /// The allocator of the program, which lays out what a thread clones for the card in one block.
 pub struct Arena;
@@ -40,46 +52,66 @@ extern "system" {
     fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
     fn LoadLibraryA(name: *const c_char) -> *mut c_void;
     fn GetProcAddress(lib: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn GetCurrentThread() -> *mut c_void;
+    fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
 }
 
-/// Asks the system for the memory up to `end`; false if it has no more.
-fn commit(end: usize) -> bool {
+/// Asks the system for the memory of a site up to `end`; false if it has no more.
+fn commit(site: usize, end: usize) -> bool {
+    let ready = &SITES[site].ready;
     loop {
-        let from = READY.load(Ordering::Relaxed);
+        let from = ready.load(Ordering::Relaxed);
         if from >= end {
             return true;
         }
         // SAFETY: a new range of addresses, that nothing else uses.
-        if from + STEP > ROOM || unsafe { VirtualAlloc((BASE + from) as *mut c_void, STEP, 0x3000, 4) }.is_null() {
+        if from + STEP > ROOM || unsafe { VirtualAlloc((BASE + site * ROOM + from) as *mut c_void, STEP, 0x3000, 4) }.is_null() {
             return false;
         }
-        READY.store(from + STEP, Ordering::Relaxed);
+        ready.store(from + STEP, Ordering::Relaxed);
     }
+}
+
+/// Whether something is in one of the sites.
+fn on_site(p: *mut u8) -> bool {
+    (BASE..BASE + SITES.len() * ROOM).contains(&(p as usize))
 }
 
 unsafe impl GlobalAlloc for Arena {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if !INSIDE.with(Cell::get) {
-            return System.alloc(l);
+            return Blocks.alloc(l);
         }
-        let mut at = USED.load(Ordering::Relaxed).next_multiple_of(l.align().max(8));
+        let site = SITE.get();
+        let used = &SITES[site].used;
+        let mut at = used.load(Ordering::Relaxed).next_multiple_of(l.align().max(8));
         if at % BANK + l.size() > BANK_ROOM {
             at = at.next_multiple_of(BANK);
         }
-        if l.size() > BANK_ROOM || !commit(at + l.size()) {
+        if l.size() > BANK_ROOM || !commit(site, at + l.size()) {
             return std::ptr::null_mut();
         }
-        USED.store(at + l.size(), Ordering::Relaxed);
-        (BASE + at) as *mut u8
+        used.store(at + l.size(), Ordering::Relaxed);
+        (BASE + site * ROOM + at) as *mut u8
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        if !INSIDE.with(Cell::get) {
+            return Blocks.alloc_zeroed(l);
+        }
+        let at = self.alloc(l);
+        if !at.is_null() {
+            at.write_bytes(0, l.size());
+        }
+        at
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if !(BASE..BASE + ROOM).contains(&(p as usize)) {
-            System.dealloc(p, l);
+        if !on_site(p) {
+            Blocks.dealloc(p, l);
         }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
-        if !INSIDE.with(Cell::get) && !(BASE..BASE + ROOM).contains(&(p as usize)) {
-            return System.realloc(p, l, size);
+        if !INSIDE.with(Cell::get) && !on_site(p) {
+            return Blocks.realloc(p, l, size);
         }
         let new = self.alloc(Layout::from_size_align_unchecked(size, l.align()));
         if !new.is_null() {
@@ -100,6 +132,27 @@ fn inside<T>(f: impl FnOnce() -> T) -> T {
     INSIDE.with(|i| i.set(true));
     let _out = Out;
     f()
+}
+
+/// Gives back most of the room, much larger once a whole world went through it than what comes next needs.
+fn tidy_up() {
+    const KEEP: usize = 2 * STEP;
+    for (k, site) in SITES.iter().enumerate() {
+        let _one = site.laying.lock().unwrap_or_else(|e| e.into_inner());
+        while site.ready.load(Ordering::Relaxed) > KEEP {
+            let last = site.ready.load(Ordering::Relaxed) - STEP;
+            site.ready.store(last, Ordering::Relaxed);
+            // SAFETY: allocated in one piece by `commit`; nothing built there is used any more.
+            unsafe { VirtualFree((BASE + k * ROOM + last) as *mut c_void, 0, 0x8000) };
+        }
+    }
+}
+
+/// For threads that the card waits for, a few milliseconds at a time: those of a generation take all processors, and
+/// would hold them back much longer than that.
+fn hurry() {
+    // SAFETY: only concerns the thread that calls.
+    unsafe { SetThreadPriority(GetCurrentThread(), 1) };
 }
 
 // ---------------- Driver ----------------
@@ -133,6 +186,8 @@ driver! {
     free = "cuMemFree_v2"(Ptr);
     alloc = "cuMemAlloc_v2"(*mut Ptr, usize);
     send = "cuMemcpyHtoD_v2"(Ptr, *const c_void, usize);
+    hold = "cuMemHostRegister_v2"(*mut c_void, usize, u32);
+    release = "cuMemHostUnregister"(*mut c_void);
     fetch = "cuMemcpyDtoH_v2"(*mut c_void, Ptr, usize);
     launch = "cuLaunchKernel"(Handle, u32, u32, u32, u32, u32, u32, u32, Handle, *const *mut c_void, *const *mut c_void);
     stream = "cuStreamCreate"(*mut Handle, u32);
@@ -155,6 +210,8 @@ pub struct Card {
     benches: Mutex<Vec<Bench>>,
     freed: std::sync::Condvar,
     parts: Mutex<HashMap<usize, std::sync::Weak<Part>>>,
+    /// Those of the world being made that are on their way
+    ahead: Mutex<Vec<std::thread::JoinHandle<Vec<Arc<Part>>>>>,
     /// Threads that prepare the work of the card: those of a generation may be busy for seconds.
     pool: rayon::ThreadPool,
 }
@@ -188,7 +245,7 @@ impl Card {
                 ok((d.function)(&mut f, module, CString::new(name).unwrap().as_ptr()), name)?;
                 kernels.push(f);
             }
-            let mut card = Self { d, ctx, module, kernels, benches: Mutex::default(), freed: std::sync::Condvar::new(), parts: Mutex::default(), pool: rayon::ThreadPoolBuilder::new().thread_name(|i| format!("card-{i}")).build().map_err(|e| e.to_string())? };
+            let mut card = Self { d, ctx, module, kernels, benches: Mutex::default(), freed: std::sync::Condvar::new(), parts: Mutex::default(), ahead: Mutex::default(), pool: rayon::ThreadPoolBuilder::new().thread_name(|i| format!("card-{i}")).start_handler(|_| hurry()).build().map_err(|e| e.to_string())? };
             // Built from the same sources?
             let out = card.room(size_of_val(&SIZES));
             let job = card.room(size_of::<SizesJob>());
@@ -221,6 +278,33 @@ impl Card {
             (self.d.current)(self.ctx);
             ok((self.d.send)(at, bytes.as_ptr().cast(), bytes.len()), "send").unwrap();
         }
+    }
+
+    /// The same for much: the card then reads the memory by itself, almost twice as fast, and no processor copies anything.
+    fn put_all(&self, at: Ptr, bytes: &[u8]) {
+        const PAGE: usize = 4096;
+        /// Held in place at once
+        const MOST: usize = 64 << 20;
+        static ONE: Mutex<()> = Mutex::new(());
+        let (first, rest) = bytes.split_at(bytes.as_ptr().align_offset(PAGE).min(bytes.len()));
+        let (pages, last) = rest.split_at(rest.len() / PAGE * PAGE);
+        self.put(at, first);
+        let at = at + first.len() as u64;
+        for (k, part) in pages.chunks(MOST).enumerate() {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let from = part.as_ptr() as *mut c_void;
+            // SAFETY: whole pages, that outlive the copy. If the system cannot hold them, they are sent as any others.
+            unsafe {
+                (self.d.current)(self.ctx);
+                let held = (self.d.hold)(from, part.len(), 0) == 0;
+                let sent = (self.d.send)(at + (k * MOST) as u64, from, part.len());
+                if held {
+                    (self.d.release)(from);
+                }
+                ok(sent, "send").unwrap();
+            }
+        }
+        self.put(at + pages.len() as u64, last);
     }
 
     fn get<T: Copy>(&self, at: Ptr, out: &mut [T]) {
@@ -320,13 +404,20 @@ impl Card {
     /// The same for something of up to `size` bytes, if that is much: panics if the computer has not that much memory
     /// left, where a clone would end the program.
     fn lay_big<T, P, R>(&self, size: usize, make: impl FnOnce() -> T, peek: impl FnOnce(&T) -> P, done: impl FnOnce(P, &Block) -> R) -> R {
-        static ONE: Mutex<()> = Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        USED.store(0, Ordering::Relaxed);
-        assert!(commit(size), "not enough memory for {size} bytes");
+        let (site, base) = (&SITES[SITE.get()], BASE + SITE.get() * ROOM);
+        let _one = site.laying.lock().unwrap_or_else(|e| e.into_inner());
+        site.used.store(0, Ordering::Relaxed);
+        assert!(commit(SITE.get(), size), "not enough memory for {size} bytes");
+        if size > 0 {
+            // The system clears each page as it is first written: on all threads, rather than during the copy.
+            const PAGE: usize = 4096;
+            // SAFETY: memory that is committed, and where nothing is built yet.
+            let clear = |k: usize| unsafe { ((base + k * PAGE) as *mut u8).write_volatile(0) };
+            self.pool.install(|| (0..size / PAGE).into_par_iter().with_min_len(1 << 10).for_each(clear));
+        }
         let root = inside(|| ManuallyDrop::new(Box::new(make())));
         let found = peek(&root);
-        let host = BASE..BASE + USED.load(Ordering::Relaxed);
+        let host = base..base + site.used.load(Ordering::Relaxed);
         let at = self.room(host.len());
         let words = unsafe { std::slice::from_raw_parts_mut(host.start as *mut usize, host.len() / 8) };
         self.pool.install(|| words.par_iter_mut().with_min_len(1 << 16).for_each(|w| {
@@ -334,17 +425,9 @@ impl Card {
                 *w = at as usize + *w - host.start;
             }
         }));
-        self.put(at, unsafe { std::slice::from_raw_parts(host.start as *const u8, host.len()) });
-        let out = done(found, &Block { host, at });
-        // A whole world leaves much more room than what comes next.
-        const KEEP: usize = 2 * STEP;
-        while READY.load(Ordering::Relaxed) > KEEP {
-            let last = READY.load(Ordering::Relaxed) - STEP;
-            READY.store(last, Ordering::Relaxed);
-            // SAFETY: allocated in one piece by `Arena::alloc`; nothing built there is used any more.
-            unsafe { VirtualFree((BASE + last) as *mut c_void, 0, 0x8000) };
-        }
-        out
+        let bytes = unsafe { std::slice::from_raw_parts(host.start as *const u8, host.len()) };
+        if bytes.len() < STEP { self.put(at, bytes) } else { self.put_all(at, bytes) }
+        done(found, &Block { host, at })
     }
 }
 
@@ -420,10 +503,10 @@ struct Over<'a> {
 impl Drop for Over<'_> {
     fn drop(&mut self) {
         // Already locked if the planning failed: the world is then given up.
-        if let Ok(mut st) = self.world.state.try_lock() {
+        if let Ok(mut st) = self.world.relief.state.try_lock() {
             st.busy.retain(|&t| t != self.tick);
         } else if !std::thread::panicking() {
-            self.world.state.lock().unwrap_or_else(|e| e.into_inner()).busy.retain(|&t| t != self.tick);
+            self.world.relief.state.lock().unwrap_or_else(|e| e.into_inner()).busy.retain(|&t| t != self.tick);
         }
     }
 }
@@ -431,7 +514,7 @@ impl Drop for Over<'_> {
 /// Something of a world, kept on the card as long as a world there uses it.
 pub(super) struct Part {
     card: std::sync::Weak<Card>,
-    block: Ptr,
+    blocks: Vec<Ptr>,
     /// Address of the `ArcInner`, as `Arc` holds it
     at: Ptr,
     /// For the rivers: where the slots of the trees start, the cells whose tree is there & the memory they take
@@ -444,7 +527,7 @@ pub(super) struct Part {
 impl Drop for Part {
     fn drop(&mut self) {
         if let Some(card) = self.card.upgrade() {
-            card.free(self.block);
+            self.blocks.iter().for_each(|&p| card.free(p));
             let trees = self.trees.get_mut().unwrap_or_else(|e| e.into_inner());
             trees.1.iter().for_each(|&p| card.free(p));
         }
@@ -453,22 +536,46 @@ impl Drop for Part {
 
 impl Card {
     /// Pointer that an `Arc` to this must hold on the card.
-    fn part<T: Send + Sync + 'static>(self: &Arc<Self>, own: &Arc<T>, copy: impl FnOnce(&Arc<T>) -> T, keep: &mut Vec<Arc<Part>>) -> Ptr {
+    fn part<T: Clone + Send + Sync + 'static>(self: &Arc<Self>, own: &Arc<T>, keep: &mut Vec<Arc<Part>>) -> Ptr {
+        self.part_with(own, &[], 0, |_| T::clone(own), keep)
+    }
+
+    /// The same for rivers, whose largest arrays go straight from where they are to the card.
+    fn rivers(self: &Arc<Self>, own: &Arc<RiverNetwork>, keep: &mut Vec<Arc<Part>>) -> Ptr {
+        let (arrays, copy) = own.apart();
+        let much: usize = arrays.iter().map(|a| a.len()).sum();
+        self.part_with(own, &arrays, own.bytes() - much, |at| copy([at[0], at[1], at[2]]), keep)
+    }
+
+    /// `copy` is told where `arrays` go. See `lay_big` for `size`.
+    fn part_with<T: Send + Sync + 'static>(self: &Arc<Self>, own: &Arc<T>, arrays: &[&[u8]], size: usize, copy: impl FnOnce(&[Ptr]) -> T, keep: &mut Vec<Arc<Part>>) -> Ptr {
         let id = Arc::as_ptr(own) as *const u8 as usize;
         let known = self.parts.lock().unwrap().get(&id).and_then(std::sync::Weak::upgrade);
         let part = known.unwrap_or_else(|| {
-            let rivers = (&**own as &dyn std::any::Any).downcast_ref::<world_sim::rivers::RiverNetwork>();
-            let (block, at, slots) = self.lay_big(
-                rivers.map_or(0, |r| r.bytes()),
-                || Arc::new(copy(own)),
-                |a| {
-                    // SAFETY: an `Arc` is one pointer.
-                    let inner = unsafe { *(a as *const Arc<T> as *const usize) };
-                    (inner, (&**a as &dyn std::any::Any).downcast_ref::<world_sim::rivers::RiverNetwork>().map(|r| r.first_slot()))
-                },
-                |(inner, slots), b| (b.at, b.on_card(inner as *const u8), slots.map_or(0, |s| b.on_card(s))),
-            );
-            let part = Arc::new(Part { card: Arc::downgrade(self), block, at, slots, trees: Mutex::default(), _own: Arc::clone(own) as _ });
+            let mut part = Part { card: Arc::downgrade(self), blocks: Vec::new(), at: 0, slots: 0, trees: Mutex::default(), _own: Arc::clone(own) as _ };
+            arrays.iter().for_each(|a| part.blocks.push(self.room(a.len())));
+            let (block, at, slots) = std::thread::scope(|s| {
+                let to = &part.blocks;
+                if !arrays.is_empty() {
+                    s.spawn(|| {
+                        hurry();
+                        to.iter().zip(arrays).for_each(|(&at, a)| self.put_all(at, a));
+                    });
+                }
+                self.lay_big(
+                    size,
+                    || Arc::new(copy(to)),
+                    |a| {
+                        // SAFETY: an `Arc` is one pointer.
+                        let inner = unsafe { *(a as *const Arc<T> as *const usize) };
+                        (inner, (&**a as &dyn Any).downcast_ref::<RiverNetwork>().map(|r| r.first_slot()))
+                    },
+                    |(inner, slots), b| (b.at, b.on_card(inner as *const u8), slots.map_or(0, |s| b.on_card(s))),
+                )
+            });
+            part.blocks.push(block);
+            (part.at, part.slots) = (at, slots);
+            let part = Arc::new(part);
             let mut parts = self.parts.lock().unwrap();
             parts.retain(|_, p| p.strong_count() > 0);
             parts.insert(id, Arc::downgrade(&part));
@@ -477,6 +584,36 @@ impl Card {
         let at = part.at;
         keep.push(part);
         at
+    }
+
+    /// Sends parts of a world while the others are being made, for the next `CardWorld::new`.
+    pub fn send_ahead(self: &Arc<Self>, parts: Vec<Arc<dyn Any + Send + Sync>>) {
+        let card = Arc::clone(self);
+        let sending = std::thread::spawn(move || {
+            hurry();
+            SITE.set(1);
+            let mut keep = Vec::new();
+            for part in parts {
+                macro_rules! send {
+                    ($($t:ty),*) => { $(if let Ok(own) = Arc::clone(&part).downcast::<$t>() { card.part(&own, &mut keep); })* };
+                }
+                send!(SphereMesh, TectonicState, GeologyState, FaultMap, ElevationState, ErosionTraces, HydroState, LakeMap, OceanState, AtmoOceanState, ClimateState, SurfaceState);
+                if let Ok(rivers) = part.downcast::<RiverNetwork>() {
+                    card.rivers(&rivers, &mut keep);
+                }
+            }
+            keep
+        });
+        self.ahead.lock().unwrap_or_else(|e| e.into_inner()).push(sending);
+    }
+
+    /// Lets go of them, if that world will never be.
+    pub fn forget(&self) {
+        let ahead = std::mem::take(&mut *self.ahead.lock().unwrap_or_else(|e| e.into_inner()));
+        std::thread::spawn(move || {
+            ahead.into_iter().for_each(|a| drop(a.join()));
+            tidy_up();
+        });
     }
 }
 
@@ -524,6 +661,14 @@ struct Kept {
     field: Ptr,
 }
 
+/// Relief & rills that the card has worked out. Worlds that only differ by changes made by hand that rivers have yet to
+/// follow share them.
+struct Relief {
+    card: Arc<Card>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
 struct State {
     fields: HashMap<Key, Kept>,
     /// Room to use again once the tile that read it last is over
@@ -548,7 +693,7 @@ pub struct CardWorld {
     terrain: Vec<u8>,
     rivers: Arc<Part>,
     _parts: Vec<Arc<Part>>,
-    state: Mutex<State>,
+    relief: Arc<Relief>,
     blocks: Vec<Ptr>,
     radius_m: f32,
 }
@@ -557,13 +702,20 @@ unsafe impl Sync for CardWorld {}
 
 impl CardWorld {
     pub fn new(card: &Arc<Card>, world: &WorldSnapshot, terrain: &Terrain) -> Self {
+        let ahead = std::mem::take(&mut *card.ahead.lock().unwrap_or_else(|e| e.into_inner()));
+        // What could not be sent is tried again.
+        let _ahead: Vec<_> = ahead.into_iter().filter_map(|a| a.join().ok()).collect();
+        Self::laid(card, world, terrain)
+    }
+
+    fn laid(card: &Arc<Card>, world: &WorldSnapshot, terrain: &Terrain) -> Self {
         let mut blocks = Vec::new();
         let mut parts = Vec::new();
         // What did not change since the last world is there already.
         macro_rules! sent {
             ($($f:ident),*) => {{
-                $(let $f = card.part(&world.$f, |v| (**v).clone(), &mut parts);)*
-                let rivers = card.part(&world.rivers, |v| (**v).clone(), &mut parts);
+                $(let $f = card.part(&world.$f, &mut parts);)*
+                let rivers = card.rivers(&world.rivers, &mut parts);
                 card.lay(
                     // SAFETY: these pointers are only followed on the card, and never dropped.
                     || unsafe { WorldSnapshot { $($f: std::mem::transmute::<Ptr, Arc<_>>($f),)* rivers: std::mem::transmute::<Ptr, Arc<_>>(rivers), params: world.params.clone(), stats: world.stats.clone() } },
@@ -575,12 +727,22 @@ impl CardWorld {
         let at = sent!(mesh, tectonics, plate_mesh, plates, geology, faults, raw_elevation, elevation, traces, hydro, lakes, ocean, atmo_ocean, climate, annual_climate, surface, hand, ponds);
         let rivers = Arc::clone(parts.last().unwrap());
         let noises = card.lay(|| Noises::new(world), |n| n as *const _, |n, b| { blocks.push(b.at); b.on_card(n) });
-        let own = card.lay(|| terrain.bare(), |t| t as *const Terrain, |t, b| { blocks.push(b.at); unsafe { std::slice::from_raw_parts(t as *const u8, size_of::<Terrain>()) }.to_vec() });
+        let volcanoes = card.part(&terrain.volcanoes, &mut parts);
+        // SAFETY: as above.
+        let own = card.lay(|| terrain.bare_with(unsafe { std::mem::transmute::<Ptr, Arc<_>>(volcanoes) }), |t| t as *const Terrain, |t, b| { blocks.push(b.at); unsafe { std::slice::from_raw_parts(t as *const u8, size_of::<Terrain>()) }.to_vec() });
         let tables = card.lay(world_core::rock::card_tables, |t| (&t.0 as *const _ as usize, &t.1 as *const _ as usize), |t, b| { blocks.push(b.at); [b.on_card(t.0 as *const u8), b.on_card(t.1 as *const u8)] });
         card.put(card.global("wf_tables"), bytes_of(&tables));
+        std::thread::spawn(tidy_up);
         parts.shrink_to_fit();
-        let state = State { fields: HashMap::new(), spare: Vec::new(), busy: Vec::new(), tick: 0, rills: HashMap::new(), rill_blocks: Vec::new(), more: Vec::new(), cells: Vec::new(), blocks: Vec::new() };
-        Self { card: Arc::clone(card), world: at, noises, terrain: own, rivers, _parts: parts, state: Mutex::new(state), blocks, radius_m: world.params.planet.radius_km * 1000.0 }
+        let relief = Arc::new(Relief { card: Arc::clone(card), state: Mutex::default() });
+        Self { card: Arc::clone(card), world: at, noises, terrain: own, rivers, _parts: parts, relief, blocks, radius_m: world.params.planet.radius_km * 1000.0 }
+    }
+
+    /// This world once changed by `WorldSnapshot::with_edits`, with `Terrain::again`: its relief is known already.
+    pub fn again(&self, world: &WorldSnapshot, terrain: &Terrain) -> Self {
+        let mut out = Self::laid(&self.card, world, terrain);
+        out.relief = Arc::clone(&self.relief);
+        out
     }
 
     /// Makes sure that the card holds the brooks & rills around a square; returns the rills.
@@ -892,7 +1054,7 @@ impl CardWorld {
                 return Some(out);
             }
             // Neither these fields nor those that inherit from them are right.
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.relief.state.lock().unwrap_or_else(|e| e.into_inner());
             let st = &mut *guard;
             let wrong = |k: &Key| std::iter::successors(Some(*k), |k| k.up()).any(|k| fresh.contains(&k));
             let gone: Vec<Key> = st.fields.keys().copied().filter(wrong).collect();
@@ -917,7 +1079,7 @@ impl CardWorld {
     #[allow(clippy::too_many_arguments)]
     fn attempt(&self, bench: &Bench, lacked: (&mut Vec<(u32, u16)>, &mut Vec<usize>), w: (&WorldSnapshot, &Terrain, &Noises), face: u8, level: u8, tx: u32, ty: u32, layer: RenderLayer) -> (Vec<u8>, Vec<u64>, Vec<Key>) {
         let mut clock = std::time::Instant::now();
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.relief.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *guard;
         (st.more.clone_from(lacked.0), st.cells.clone_from(lacked.1));
         self.tidy(st, w.0);
@@ -1046,7 +1208,7 @@ pub fn lend(terrain: &Terrain, world: &Arc<CardWorld>) {
     let _ = terrain.lender.set(Box::new(move |key| {
         let world = world.upgrade()?;
         // Never waits for long: whoever holds the lock may itself wait for the thread that asks.
-        let st = (0..40).find_map(|_| world.state.try_lock().ok().or_else(|| {
+        let st = (0..40).find_map(|_| world.relief.state.try_lock().ok().or_else(|| {
             std::thread::sleep(std::time::Duration::from_millis(1));
             None
         }))?;
@@ -1076,9 +1238,13 @@ pub static SPENT: Mutex<[(f64, u32); NAMES.len()]> = Mutex::new([(0.0, 0); NAMES
 
 impl Drop for CardWorld {
     fn drop(&mut self) {
+        self.blocks.iter().for_each(|&p| self.card.free(p));
+    }
+}
+
+impl Drop for Relief {
+    fn drop(&mut self) {
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        for &p in self.blocks.iter().chain(&st.blocks).chain(&st.rill_blocks) {
-            self.card.free(p);
-        }
+        st.blocks.iter().chain(&st.rill_blocks).for_each(|&p| self.card.free(p));
     }
 }

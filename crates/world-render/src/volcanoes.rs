@@ -106,27 +106,27 @@ pub struct Volcanic {
 #[derive(Clone)]
 pub struct Volcanoes {
     pub list: Vec<Volcano>,
-    /// Those that may be seen from somewhere in each cell.
-    of_cell: Vec<Vec<u32>>,
+    /// Those that may be seen from somewhere in cell `i`: `near[offsets[i]..offsets[i + 1]]`.
+    offsets: Vec<u32>,
+    near: Vec<u32>,
 }
 
 impl Volcanoes {
     pub fn build(world: &WorldSnapshot) -> Self {
         let mesh = &world.mesh;
         let km = 1.0 / world.params.planet.radius_km; // radians per km
-        let mut all = Self { list: Vec::new(), of_cell: vec![Vec::new(); mesh.cell_count()] };
         // As in the drawing of rivers
         let valley = Noise3D::new(WorldSeed::from_str(&world.params.seed).stage_u64("lod_valley"));
-        let sites: Vec<Site> = sites(world).par_iter().map(|site| Site { pos: beside_rivers(world, &valley, site, km), ..*site }).collect();
-        for (id, site) in sites.iter().enumerate() {
+        let sites = sites(world);
+        let sites: Vec<Site> = sites.par_iter().map(|site| Site { pos: beside_rivers(world, &valley, site, km), ..*site }).collect();
+        let made: Vec<(Volcano, Vec<usize>)> = sites.par_iter().enumerate().filter_map(|(id, site)| {
             let cell = mesh.nearest_cell(site.pos);
             if world.lakes.lake_at(cell).is_some() {
-                continue;
+                return None;
             }
             let ground = world.elevation.elevation_m[cell];
             let warm = world.annual_climate.temperature_c[cell] > 18.0;
-            let Some(v) = Volcano::new(world, id + 1, site, ground, warm, km) else { continue };
-            let k = all.list.len() as u32;
+            let v = Volcano::new(world, id + 1, site, ground, warm, km)?;
             // Cells are less than 0.75 edge wide on each side of their center.
             let near = v.reach + 0.75 * mesh.avg_edge_rad;
             let (mut found, mut next) = (vec![cell], 0);
@@ -138,12 +138,14 @@ impl Volcanoes {
                 }
                 next += 1;
             }
-            for c in found {
-                all.of_cell[c].push(k);
-            }
-            all.list.push(v);
-        }
-        all
+            Some((v, found))
+        }).collect();
+        let mut near: Vec<(usize, u32)> = made.iter().zip(0..).flat_map(|((_, found), k)| found.iter().map(move |&c| (c, k))).collect();
+        near.par_sort_unstable();
+        let mut offsets = vec![0; mesh.cell_count() + 1];
+        near.iter().for_each(|n| offsets[n.0 + 1] += 1);
+        (1..offsets.len()).for_each(|i| offsets[i] += offsets[i - 1]);
+        Self { list: made.into_iter().map(|m| m.0).collect(), offsets, near: near.into_iter().map(|n| n.1).collect() }
     }
 
     /// Craters that give off gases today: where they are, how wide (radians) & how strongly, in `[0, 1]`:
@@ -158,7 +160,7 @@ impl Volcanoes {
     /// Volcanoes around `dir`. `nearest` is the mesh cell closest to it.
     pub fn sample(&self, noise: &Noise3D, dir: Vec3, nearest: usize, nyquist: f32) -> Volcanic {
         let mut out = Volcanic::default();
-        for &k in &self.of_cell[nearest] {
+        for &k in &self.near[self.offsets[nearest] as usize..self.offsets[nearest + 1] as usize] {
             self.list[k as usize].shape(noise, dir, nyquist, &mut out);
         }
         out.buried = smoothstep(60.0, 480.0, out.lift_m);
@@ -606,6 +608,12 @@ mod tests {
         assert!(heights.len() > 20);
         assert!((500.0..1300.0).contains(&at(0.5)), "Median height {:.0} m", at(0.5));
         assert!(at(1.0) > 1.6 * at(0.5));
+        // Each cell knows all those around.
+        let near = |c: usize, v: &Volcano| (w.mesh.positions[c] - v.pos).length() < v.reach + 0.75 * w.mesh.avg_edge_rad || w.mesh.nearest_cell(v.pos) == c;
+        for c in (0..w.mesh.cell_count()).step_by(7) {
+            let plain: Vec<u32> = (0..).zip(&all.list).filter(|(_, v)| near(c, v)).map(|(k, _)| k).collect();
+            assert_eq!(plain, all.near[all.offsets[c] as usize..all.offsets[c + 1] as usize]);
+        }
         // Beyond its reach a volcano must leave the ground alone.
         let noise = Noise3D::new(7);
         for v in &all.list {

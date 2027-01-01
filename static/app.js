@@ -2710,19 +2710,20 @@ async function makeWorld(params) {
 let worldShown = null, sculpted = false;
 const planetOf = ({ edits, ...planet }) => JSON.stringify(planet);
 
-function showWorld({ params, version, stats, draft }) {
+// `edited` if it only comes from a stroke of this window.
+function showWorld({ params, version, stats, draft }, edited = false) {
   const same = worldShown && planetOf(worldShown) === planetOf(params);
   const strokes = same ? changedStrokes(worldShown.edits, params.edits) : [];
   sculpted = same && (sculpted || strokes.length > 0);
   worldShown = params;
   // Once rivers have followed, anything may have moved a little.
-  const near = strokes.length > 0 && (draft || !strokes.some(({ tool }) => ["raise", "smooth", "rough", "lake"].includes(tool)));
+  const near = strokes.length ? draft || !strokes.some(({ tool }) => ["raise", "smooth", "rough", "lake"].includes(tool)) : edited;
   if (sculpted) keepTiles(version, near ? touchedBy(strokes, params.planet.radius_km) : () => true);
   else state.version = version;
   // A search among all summits would be too long after each stroke.
   const pending = document.getElementById("statMaxElev").textContent === "…";
-  updateStatsUI(stats, !strokes.length || (pending && !draft));
-  if (!strokes.length) fetchFlowFields();
+  updateStatsUI(stats, edited || strokes.length ? pending && !draft && !brush.stroke : true);
+  if (!strokes.length && !edited) fetchFlowFields();
   showEdits(params);
   if (draft) (sculpted ? refineLater : refineWorld)(params, version);
 }
@@ -2750,7 +2751,7 @@ function adoptWorld(world) {
   // The same world in more detail must not undo what is being typed.
   if (JSON.stringify(world.params) !== JSON.stringify(state.params)) {
     // Nor the strokes on their way.
-    state.params = brush.sending ? withEdits(world.params, brush.edits) : world.params;
+    state.params = brush.sending || brush.stroke ? withEdits(world.params, brush.edits) : world.params;
     syncControlsFromParams(world.params);
   }
   showWorld(world);

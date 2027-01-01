@@ -99,6 +99,33 @@ impl Noise3D {
         self.sample_cell(cell.map(|c| c as i32), [0, 1, 2].map(|k| (at[k] - cell[k]) as f32))
     }
 
+    /// `sample(p * freq)` at eight points close to each other, given as their x, y & z.
+    #[inline]
+    pub fn sample_near(&self, p: &[[f32; LANES]; 3], freq: f32) -> [f32; LANES] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        return simd::sample8_near(&self.perm, p, freq);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        std::array::from_fn(|k| self.sample(Vec3::new(p[0][k], p[1][k], p[2][k]) * freq))
+    }
+
+    /// The same for `fbm_fine(p, 1, freq, ..)`.
+    #[inline]
+    pub fn sample_fine_near(&self, p: &[[f64; LANES]; 3], freq: f64) -> [f32; LANES] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        return simd::fine8_near::<false>(&self.perm, p, freq);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        std::array::from_fn(|k| self.fbm_fine([p[0][k], p[1][k], p[2][k]], 1, freq, 1.0, 1.0))
+    }
+
+    /// The same for `sample_sharp`.
+    #[inline]
+    pub fn sample_sharp_near(&self, p: &[[f64; LANES]; 3], freq: f64) -> [f32; LANES] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        return simd::fine8_near::<true>(&self.perm, p, freq);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        std::array::from_fn(|k| self.sample_sharp([p[0][k], p[1][k], p[2][k]], freq))
+    }
+
     /// Noise at `f` of the lower corner of a cell of the lattice.
     #[inline(always)]
     fn sample_cell(&self, [xi, yi, zi]: [i32; 3], [xf, yf, zf]: [f32; 3]) -> f32 {
@@ -140,7 +167,7 @@ impl Noise3D {
 
     /// `sample(p * freq[i])` for the first `count` frequencies; the other results are arbitrary.
     #[inline]
-    fn sample_octaves(&self, p: Vec3, freq: &[f32; LANES], count: usize) -> [f32; LANES] {
+    pub fn sample_octaves(&self, p: Vec3, freq: &[f32; LANES], count: usize) -> [f32; LANES] {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if count > 1 {
             return simd::sample8(&self.perm, p, freq);
@@ -348,6 +375,33 @@ impl Noise3D {
             from = ends[k];
             values[range.clone()].iter().zip(&amps[range]).fold(0.0f32, |sum, (n, a)| sum + n * a) / norms[k].max(1e-6)
         })
+    }
+
+    /// `fbm_band(p + apart[k], octaves, frequency, lacunarity, gain, max_freq)` for three shifts at eight points, given as
+    /// their x, y & z: same bits, at less cost when the points hardly move from one call to the next. 8 octaves at most.
+    pub fn trio(&self, apart: [Vec3; 3], octaves: u32, frequency: f32, lacunarity: f32, gain: f32, max_freq: f32) -> impl FnMut(&[[f32; LANES]; 3]) -> [[f32; LANES]; 3] + '_ {
+        let half_max = max_freq * 0.5;
+        let norm = if (1.0 - gain).abs() < 1e-5 { octaves as f32 } else { (1.0 - gain.powi(octaves as i32)) / (1.0 - gain) };
+        let (mut all, mut count) = ([(0.0f32, 0.0f32); LANES], 0);
+        let (mut freq, mut amp) = (frequency, 1.0f32);
+        while count < octaves as usize && freq < max_freq {
+            all[count] = (freq, amp * if freq > half_max { (max_freq - freq) / half_max } else { 1.0 });
+            count += 1;
+            freq *= lacunarity;
+            amp *= gain;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let mut cells = [[simd::Cells::new(); 3]; LANES];
+        move |p| {
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            let sums = simd::sums8(&self.perm, p, &apart, &all[..count], &mut cells);
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            let sums = apart.map(|o| std::array::from_fn(|k| {
+                let p = Vec3::new(p[0][k], p[1][k], p[2][k]) + o;
+                all[..count].iter().fold(0.0f32, |sum, &(f, a)| sum + self.sample(p * f) * a)
+            }));
+            sums.map(|sum| sum.map(|sum| sum / norm.max(1e-6)))
+        }
     }
 
     /// Evaluates a sub-range of FBM octaves `[start_oct, end_oct)` normalized by the full `total_octaves`
@@ -579,6 +633,31 @@ mod tests {
             for k in 0..LANES {
                 let [x, y, z] = p.map(|c| (c * f64::from(freq[k])).rem_euclid(256.0) as f32);
                 assert_eq!(fast[k].to_bits(), noise.sample(Vec3::new(x, y, z)).to_bits(), "{k} at {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn points_together_have_the_noise_of_each_one() {
+        let noise = Noise3D::new(11);
+        let apart = [Vec3::new(2.3, 9.4, 5.1), Vec3::new(8.7, 3.2, 1.6), Vec3::new(4.9, 6.8, 10.2)];
+        let mut trio = noise.trio(apart, 7, 90.0, 2.13, 0.48, 4000.0);
+        for i in 0..5_000 {
+            // Close to each other, but for some of them
+            let t = i as f32 * 0.01;
+            let far = |k: usize| if (i / 64 + k) % 11 == 0 { 0.3 } else { 1e-4 * k as f32 };
+            let p: [[f32; LANES]; 3] = [0.37f32, 0.73, 0.11].map(|f| std::array::from_fn(|k| (t * f).sin() + far(k)));
+            let fine = p.map(|c| c.map(f64::from));
+            let sums = trio(&p);
+            for freq in [17.0, 455.0, 8354.3] {
+                let (near, wrapped, sharp) = (noise.sample_near(&p, freq), noise.sample_fine_near(&fine, f64::from(freq)), noise.sample_sharp_near(&fine, f64::from(freq)));
+                for k in 0..LANES {
+                    let (one, own) = (Vec3::new(p[0][k], p[1][k], p[2][k]), [fine[0][k], fine[1][k], fine[2][k]]);
+                    let plain = [noise.sample(one * freq), noise.fbm_fine(own, 1, f64::from(freq), 1.0, 1.0), noise.sample_sharp(own, f64::from(freq))];
+                    assert_eq!([near[k], wrapped[k], sharp[k]].map(f32::to_bits), plain.map(f32::to_bits), "{one:?} at {freq}");
+                    let plain = apart.map(|o| noise.fbm_band(one + o, 7, 90.0, 2.13, 0.48, 4000.0));
+                    assert_eq!(sums.map(|s| s[k].to_bits()), plain.map(f32::to_bits), "three sums at {one:?}");
+                }
             }
         }
     }

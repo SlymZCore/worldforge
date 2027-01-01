@@ -4,8 +4,12 @@
 //! inflow is larger, the lake fills up to its sill and overflows into a river. Otherwise it stays
 //! closed: rivers end there and the lake only covers what evaporation can balance (salt lakes).
 
+use rayon::prelude::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::{AcqRel, Relaxed}};
 use crate::erosion::{
-    evaporation_capacity_mm, land_evaporation_mm, route_drainage, runoff, Drainage,
+    evaporation_capacity_mm, land_evaporation_mm, runoff, Drainage, Flood,
 };
 use crate::refine::BROAD_RAD;
 use world_core::math::{smoothstep, Vec3};
@@ -109,210 +113,351 @@ pub struct WaterBalance {
 struct Hollow {
     outlet: usize,
     bottom: usize,
+    /// By rising level, as in `Drainage::order`; none if it is no longer there.
     cells: Vec<u32>,
     loss: f32,
+    /// Neither sawn through nor filled by rivers
+    lasts: bool,
+}
+
+impl Drainage {
+    /// Place of a cell in `order`.
+    fn rank(&self, c: u32) -> u64 {
+        u64::from(self.filled[c as usize].to_bits()) << 32 | u64::from(c)
+    }
+
+    /// Cells that flow into another one, in the same order as in `order`.
+    #[inline]
+    pub(crate) fn donors(&self, mesh: &SphereMesh, i: usize) -> impl DoubleEndedIterator<Item = usize> {
+        let (mut ranks, mut count) = ([u64::MAX; 6], 0);
+        for &nb in mesh.neighbors_of(i).iter().filter(|&&nb| self.receiver[nb as usize] as usize == i) {
+            ranks[count] = self.rank(nb);
+            count += 1;
+        }
+        if count > 1 {
+            ranks.sort_unstable();
+        }
+        (0..count).map(move |k| ranks[k] as u32 as usize)
+    }
+
+    /// The cells of `order` by index, which makes neighbors lie close in memory.
+    pub(crate) fn land(&self) -> Vec<u32> {
+        // Without any sea, water goes nowhere.
+        let sea = self.filled.par_iter().any(|&m| m <= 0.0);
+        (0..self.filled.len() as u32).into_par_iter().filter(|&c| sea && self.filled[c as usize] > 0.0).collect()
+    }
+
+    /// The land cell that another one flows into, if any.
+    #[inline]
+    pub(crate) fn next(&self, i: usize) -> Option<usize> {
+        let r = self.receiver[i] as usize;
+        (r != i && self.filled[r] > 0.0).then_some(r)
+    }
+}
+
+pub(crate) fn zeros<T: Default + Send>(n: usize) -> Vec<T> {
+    (0..n).into_par_iter().map(|_| T::default()).collect()
+}
+
+/// What flows where, and in which hollows. Once sinks come or go, only what depends on them is worked out again.
+struct Flows<'a, L> {
+    mesh: &'a SphereMesh,
+    h: &'a [f32],
+    /// Water that each cell gives, and what it loses under a lake
+    rain: Vec<f32>,
+    loss: L,
+    /// But for `order`
+    net: Drainage,
+    land: Vec<u32>,
+    hollow_of: Vec<u32>,
+    hollows: Vec<Hollow>,
+    /// Bits of the water leaving each cell
+    discharge: Vec<AtomicU32>,
+    /// See `down_rivers`
+    awaited: Vec<AtomicU8>,
+    /// Cells where it is about to be worked out again
+    stale: Vec<AtomicBool>,
+}
+
+/// Gives each of these cells its turn once all those among them that flow into it have had theirs, on all threads.
+/// `awaited` counts for each cell those that are still to come: 0 before & after.
+pub(crate) fn down_rivers(net: &Drainage, cells: &[u32], awaited: &[AtomicU8], turn: impl Fn(usize) + Sync) {
+    let next = |c: u32| net.next(c as usize);
+    cells.par_iter().filter_map(|&c| next(c)).for_each(|r| { awaited[r].fetch_add(1, Relaxed); });
+    let springs: Vec<u32> = cells.par_iter().copied().filter(|&c| awaited[c as usize].load(Relaxed) == 0).collect();
+    springs.into_par_iter().for_each(|mut c| loop {
+        turn(c as usize);
+        match next(c) {
+            Some(r) if awaited[r].fetch_sub(1, AcqRel) == 1 => c = r as u32,
+            _ => break,
+        }
+    });
+}
+
+/// Works out the value of each of these cells from that of the land cell that it flows into, if any, on all threads. The
+/// others get `rest`.
+pub(crate) fn up_rivers(net: &Drainage, cells: &[u32], rest: impl Fn(usize) -> u32 + Sync, value: impl Fn(usize, Option<u32>) -> u32 + Sync) -> Vec<u32> {
+    const UNKNOWN: u32 = u32::MAX;
+    let values: Vec<AtomicU32> = (0..net.receiver.len()).into_par_iter().map(|i| AtomicU32::new(rest(i))).collect();
+    cells.par_iter().for_each(|&c| values[c as usize].store(UNKNOWN, Relaxed));
+    // Several threads may come by the same cell, and then find the same.
+    cells.par_iter().with_min_len(1024).for_each_init(Vec::new, |way: &mut Vec<usize>, &c| {
+        let mut at = Some(c as usize);
+        let mut below = None;
+        while let Some(i) = at {
+            let known = values[i].load(Relaxed);
+            if known != UNKNOWN {
+                below = Some(known);
+                break;
+            }
+            way.push(i);
+            at = net.next(i);
+        }
+        while let Some(i) = way.pop() {
+            let found = value(i, below);
+            values[i].store(found, Relaxed);
+            below = Some(found);
+        }
+    });
+    values.into_iter().map(AtomicU32::into_inner).collect()
+}
+
+/// The same for altitudes & the like.
+pub(crate) fn up_rivers_f32(net: &Drainage, cells: &[u32], rest: f32, value: impl Fn(usize, Option<f32>) -> f32 + Sync) -> Vec<f32> {
+    let bits = up_rivers(net, cells, |_| rest.to_bits(), |i, below| value(i, below.map(f32::from_bits)).to_bits());
+    bits.into_iter().map(f32::from_bits).collect()
+}
+
+impl<'a, L: Fn(usize) -> f32 + Sync> Flows<'a, L> {
+    fn new(mesh: &'a SphereMesh, h: &'a [f32], rain: Vec<f32>, loss: L, net: Drainage) -> Self {
+        let n = h.len();
+        let land = net.land();
+        let mut out = Self {
+            mesh, h, rain, loss, net,
+            land: Vec::new(),
+            hollow_of: vec![NO_LAKE; n],
+            hollows: Vec::new(),
+            discharge: zeros(n),
+            awaited: zeros(n),
+            stale: zeros(n),
+        };
+        out.group(&land);
+        out.carry(&land);
+        out.land = land;
+        out
+    }
+
+    fn leaving(&self, i: usize) -> f32 {
+        f32::from_bits(self.discharge[i].load(Relaxed))
+    }
+
+    /// Water that gathers in a cell, before any lake there takes its share.
+    fn gathered(&self, i: usize) -> f32 {
+        self.net.donors(self.mesh, i).rev().fold(self.rain[i], |sum, d| sum + self.leaving(d))
+    }
+
+    /// Brings hollows & flows up to date, once the ways of the water have changed in the cells `moved`.
+    fn follow(&mut self, moved: &[u32]) {
+        let anew = self.group(moved);
+        // What flows through these cells changes all the way down.
+        let claim = |i: usize| (self.h[i] > 0.0 && !self.stale[i].swap(true, Relaxed)).then_some(i as u32);
+        let down = |c: u32| std::iter::successors(claim(c as usize), |&c| self.net.next(c as usize).and_then(claim));
+        let stale: Vec<u32> = moved.par_iter().chain(&anew).flat_map_iter(|&c| down(c)).collect();
+        self.carry(&stale);
+        stale.par_iter().for_each(|&c| self.stale[c as usize].store(false, Relaxed));
+    }
+
+    /// Finds again the hollows around the cells `moved`, and gives their cells.
+    fn group(&mut self, moved: &[u32]) -> Vec<u32> {
+        let (net, h, hollow_of) = (&self.net, self.h, &mut self.hollow_of);
+        let flooded = |c: &u32| net.filled[*c as usize] - h[*c as usize] > MIN_DEPTH_M;
+        let mut anew: Vec<u32> = moved.par_iter().copied().filter(flooded).collect();
+        let hollows = &mut self.hollows;
+        let mut undo = |k: u32, hollow_of: &mut [u32], anew: &mut Vec<u32>| {
+            if k != NO_LAKE {
+                hollows[k as usize].lasts = false;
+                let cells = std::mem::take(&mut hollows[k as usize].cells);
+                cells.iter().for_each(|&c| hollow_of[c as usize] = NO_LAKE);
+                anew.extend(cells.into_iter().filter(flooded));
+            }
+        };
+        moved.iter().for_each(|&c| undo(hollow_of[c as usize], hollow_of, &mut anew));
+        // Those that they join now
+        let mut k = 0;
+        while k < anew.len() {
+            undo(hollow_of[net.receiver[anew[k] as usize] as usize], hollow_of, &mut anew);
+            k += 1;
+        }
+        anew.par_sort_unstable_by_key(|&c| net.rank(c));
+        anew.dedup();
+
+        // Receivers come first, so the outlet opens each group.
+        let first_new = self.hollows.len();
+        for &c in &anew {
+            let i = c as usize;
+            let r = net.receiver[i] as usize;
+            let same = hollow_of[r] != NO_LAKE && net.filled[i] - net.filled[r] < 0.5;
+            let id = if same { hollow_of[r] } else { self.hollows.len() as u32 };
+            if !same {
+                self.hollows.push(Hollow { outlet: i, bottom: i, cells: Vec::new(), loss: 0.0, lasts: false });
+            }
+            hollow_of[i] = id;
+            let hollow = &mut self.hollows[id as usize];
+            hollow.cells.push(c);
+            hollow.loss += (self.loss)(i);
+            if h[i] < h[hollow.bottom] {
+                hollow.bottom = i;
+            }
+        }
+        for b in &mut self.hollows[first_new..] {
+            let depth = net.filled[b.outlet] - h[b.bottom];
+            b.lasts = depth > LONE_DEPTH_M || (b.cells.len() > 1 && depth > 0.25 * LONE_DEPTH_M);
+            if b.cells.len() == 1 {
+                b.loss *= open_cover(self.mesh, net.filled[b.bottom] - h[b.bottom], 1);
+            }
+        }
+        anew
+    }
+
+    /// Carries water down through some cells. A hollow settles its balance at its outlet, reached last.
+    fn carry(&self, cells: &[u32]) {
+        down_rivers(&self.net, cells, &self.awaited, |i| {
+            let mut water = self.gathered(i);
+            let hollow = self.hollows.get(self.hollow_of[i] as usize);
+            if let Some(b) = hollow.filter(|b| b.lasts && b.outlet == i) {
+                water = (water - b.loss).max(0.0);
+            }
+            self.discharge[i].store(water.to_bits(), Relaxed);
+        });
+    }
 }
 
 pub fn balance_water(mesh: &SphereMesh, h: &[f32], climate: &ClimateState) -> WaterBalance {
     let n = h.len();
     let loss = |i: usize| mesh.areas[i] * evaporation(climate, i);
+    let rain: Vec<f32> = (0..n).into_par_iter().map(|i| mesh.areas[i] * runoff(climate.moisture[i], climate.temperature_c[i])).collect();
     let mut sinks: Vec<u32> = Vec::new();
     // What each sink loses once full, and hollows that were closed until more water came.
     let mut holds: Vec<f32> = Vec::new();
     let mut open = vec![false; n];
-    let mut pass = 0;
-    loop {
-        pass += 1;
+    let flood = Flood::new(mesh, h);
+    let mut flows = Flows::new(mesh, h, rain, loss, flood.ways());
+    let drained = flood.copy();
+    for _ in 1..MAX_PASSES {
         crate::stop::check();
-        let net = route_drainage(mesh, h, &sinks);
-
-        // Group flooded cells by hollow; receivers come first, so the outlet opens each group.
-        let mut hollow_of = vec![NO_LAKE; n];
-        let mut hollows: Vec<Hollow> = Vec::new();
-        for &c in &net.order {
-            let i = c as usize;
-            if net.filled[i] - h[i] <= MIN_DEPTH_M {
-                continue;
-            }
-            let r = net.receiver[i] as usize;
-            let same = hollow_of[r] != NO_LAKE && net.filled[i] - net.filled[r] < 0.5;
-            let id = if same { hollow_of[r] } else { hollows.len() as u32 };
-            if !same {
-                hollows.push(Hollow { outlet: i, bottom: i, cells: Vec::new(), loss: 0.0 });
-            }
-            hollow_of[i] = id;
-            let hollow = &mut hollows[id as usize];
-            hollow.cells.push(c);
-            hollow.loss += loss(i);
-            if h[i] < h[hollow.bottom] {
-                hollow.bottom = i;
-            }
-        }
-
-        let lasting: Vec<bool> = hollows
-            .iter()
-            .map(|b| {
-                let depth = net.filled[b.outlet] - h[b.bottom];
-                depth > LONE_DEPTH_M || (b.cells.len() > 1 && depth > 0.25 * LONE_DEPTH_M)
-            })
-            .collect();
-        for k in &mut hollow_of {
-            if *k != NO_LAKE && !lasting[*k as usize] {
-                *k = NO_LAKE;
-            }
-        }
-
-        for hollow in hollows.iter_mut().filter(|b| b.cells.len() == 1) {
-            hollow.loss *= open_cover(mesh, net.filled[hollow.bottom] - h[hollow.bottom], 1);
-        }
-
-        // Carry water downstream; a hollow settles its balance at its outlet, reached last.
-        let mut discharge = vec![0.0f32; n];
-        for &c in &net.order {
-            discharge[c as usize] = mesh.areas[c as usize] * runoff(climate.moisture[c as usize], climate.temperature_c[c as usize]);
-        }
-        let mut new_sinks = Vec::new();
-        for &c in net.order.iter().rev() {
-            let i = c as usize;
-            if hollow_of[i] != NO_LAKE {
-                let hollow = &hollows[hollow_of[i] as usize];
-                if hollow.outlet == i {
-                    if discharge[i] < hollow.loss && !open[hollow.bottom] {
-                        new_sinks.push((hollow.bottom as u32, hollow.loss));
-                    }
-                    discharge[i] = (discharge[i] - hollow.loss).max(0.0);
-                }
-            }
-            let r = net.receiver[i] as usize;
-            if r != i && h[r] > 0.0 {
-                discharge[r] += discharge[i];
-            }
-        }
+        let dries = |b: &&Hollow| b.lasts && !open[b.bottom] && flows.gathered(b.outlet) < b.loss;
+        let new_sinks: Vec<(u32, f32)> = flows.hollows.iter().filter(dries).map(|b| (b.bottom as u32, b.loss)).collect();
         // Rivers that used to flow elsewhere may end in a sink. With more water than it can lose, it overflows:
         // otherwise its lake would rise past its sill and drown the plains around.
-        let fed: Vec<u32> = sinks.iter().zip(&holds).filter(|(&s, &hold)| discharge[s as usize] > hold).map(|(&s, _)| s).collect();
-        if !(new_sinks.is_empty() && fed.is_empty()) && pass < MAX_PASSES {
-            for &s in &fed {
-                open[s as usize] = true;
-            }
-            // The others never overflow: their bottom ends the rivers around them.
-            (sinks, holds) = sinks.into_iter().zip(holds).filter(|&(s, _)| !open[s as usize]).chain(new_sinks).unzip();
-            continue;
+        let fed: Vec<u32> = sinks.iter().zip(&holds).filter(|(&s, &hold)| flows.leaving(s as usize) > hold).map(|(&s, _)| s).collect();
+        if new_sinks.is_empty() && fed.is_empty() {
+            break;
         }
+        for &s in &fed {
+            open[s as usize] = true;
+        }
+        // The others never overflow: their bottom ends the rivers around them.
+        (sinks, holds) = sinks.into_iter().zip(holds).filter(|&(s, _)| !open[s as usize]).chain(new_sinks).unzip();
+        let moved = drained.change_sinks(&flood, &fed, &sinks, &mut flows.net);
+        flows.follow(&moved);
+    }
+    let Flows { mut net, land, mut hollows, discharge, loss, .. } = flows;
+    let discharge: Vec<f32> = discharge.into_par_iter().map(|d| f32::from_bits(d.into_inner())).collect();
+    let mut ranks: Vec<u64> = land.into_par_iter().map(|c| net.rank(c)).collect();
+    ranks.par_sort_unstable();
+    net.order = ranks.into_par_iter().map(|rank| rank as u32).collect();
 
-        let mut map = LakeMap {
-            lakes: Vec::new(),
-            lake_of: vec![NO_LAKE; n],
-            cover: vec![0.0; n],
-            salt: vec![0.0; n],
-            near: vec![false; n],
-            cell_rad: mesh.avg_edge_rad,
-        };
-        for hollow in hollows.iter().zip(&lasting).filter(|(_, &lasts)| lasts).map(|(b, _)| b) {
-            let lake = Lake { level_m: net.filled[hollow.outlet], surface_m: net.filled[hollow.outlet], closed: false };
-            let id = map.lakes.len() as u32;
-            map.lakes.push(lake);
-            for &c in &hollow.cells {
-                let i = c as usize;
-                map.lake_of[i] = id;
-                map.cover[i] = open_cover(mesh, lake.level_m - h[i], hollow.cells.len());
-            }
+    let mut map = LakeMap {
+        lakes: Vec::new(),
+        lake_of: (0..n).into_par_iter().map(|_| NO_LAKE).collect(),
+        cover: vec![0.0; n],
+        salt: vec![0.0; n],
+        near: vec![false; n],
+        cell_rad: mesh.avg_edge_rad,
+    };
+    hollows.retain(|b| b.lasts);
+    hollows.sort_unstable_by_key(|b| net.rank(b.outlet as u32));
+    for hollow in &hollows {
+        let lake = Lake { level_m: net.filled[hollow.outlet], surface_m: net.filled[hollow.outlet], closed: false };
+        let id = map.lakes.len() as u32;
+        map.lakes.push(lake);
+        for &c in &hollow.cells {
+            let i = c as usize;
+            map.lake_of[i] = id;
+            map.cover[i] = open_cover(mesh, lake.level_m - h[i], hollow.cells.len());
+            map.shore(mesh, i);
         }
-        fill_closed_lakes(&net, h, &sinks, &discharge, loss, &mut map);
-        spread_salt(&net, h, &sinks, &discharge, loss, climate, &mut map);
-        for i in 0..n {
-            if map.lake_of[i] != NO_LAKE {
-                map.near[i] = true;
-                for &nb in mesh.neighbors_of(i) {
-                    map.near[nb as usize] = true;
-                }
-            }
+    }
+    sinks.sort_unstable_by_key(|&s| net.rank(s));
+    for &s in &sinks {
+        fill_closed_lake(mesh, &net, h, s as usize, discharge[s as usize], &loss, &mut map);
+        spread_salt(mesh, &net, h, s as usize, discharge[s as usize], &loss, climate, &mut map);
+    }
+    WaterBalance { drainage: net, discharge, lakes: map }
+}
+
+/// Visits the cells of a closed basin by rising level, from its bottom on, as long as `visit` wants more.
+fn flood_basin(mesh: &SphereMesh, net: &Drainage, sink: usize, mut visit: impl FnMut(usize) -> bool) {
+    let mut shore = BinaryHeap::from([Reverse(net.rank(sink as u32))]);
+    while let Some(Reverse(rank)) = shore.pop() {
+        let i = rank as u32 as usize;
+        if !visit(i) {
+            return;
         }
-        return WaterBalance { drainage: net, discharge, lakes: map };
+        shore.extend(net.donors(mesh, i).map(|d| Reverse(net.rank(d as u32))));
     }
 }
 
-/// Floods each closed basin from its bottom until evaporation balances the inflow.
-fn fill_closed_lakes(
-    net: &Drainage,
-    h: &[f32],
-    sinks: &[u32],
-    discharge: &[f32],
-    loss: impl Fn(usize) -> f32,
-    map: &mut LakeMap,
-) {
-    let mut water: Vec<f32> = sinks.iter().map(|&s| discharge[s as usize]).collect();
-    let mut basin = vec![NO_LAKE; h.len()];
-    let mut lake_id = vec![NO_LAKE; sinks.len()];
-    for (k, &s) in sinks.iter().enumerate() {
-        basin[s as usize] = k as u32;
-    }
-    // Cells come by increasing height within a basin.
-    for &c in &net.order {
-        let i = c as usize;
-        if basin[i] == NO_LAKE {
-            basin[i] = basin[net.receiver[i] as usize];
+/// Floods a closed basin from its bottom until evaporation balances the inflow.
+fn fill_closed_lake(mesh: &SphereMesh, net: &Drainage, h: &[f32], sink: usize, mut water: f32, loss: impl Fn(usize) -> f32, map: &mut LakeMap) {
+    let mut id = NO_LAKE;
+    flood_basin(mesh, net, sink, |i| {
+        // It may reach a higher lake that spills into this one.
+        if water <= 0.0 || map.lake_of[i] != NO_LAKE {
+            return false;
         }
-        let k = basin[i];
-        if k == NO_LAKE || water[k as usize] <= 0.0 {
-            continue;
-        }
-        let k = k as usize;
-        let cover = (water[k] / loss(i)).min(1.0);
-        water[k] = if cover < 1.0 { 0.0 } else { water[k] - loss(i) };
-        if map.lake_of[i] != NO_LAKE {
-            // Reached a higher lake that spills into this one.
-            water[k] = 0.0;
-            continue;
-        }
+        let cover = (water / loss(i)).min(1.0);
+        water = if cover < 1.0 { 0.0 } else { water - loss(i) };
         if cover < MIN_COVER {
-            continue;
+            return false;
         }
-        if lake_id[k] == NO_LAKE {
-            lake_id[k] = map.lakes.len() as u32;
+        if id == NO_LAKE {
+            id = map.lakes.len() as u32;
             map.lakes.push(Lake { level_m: h[i], surface_m: h[i], closed: true });
         }
         // Dips smaller than a lake of their own come after their sill, so the level never goes down.
-        let level = &mut map.lakes[lake_id[k] as usize].level_m;
+        let level = &mut map.lakes[id as usize].level_m;
         *level = level.max(h[i] + 1.0);
-        map.lake_of[i] = lake_id[k];
+        map.lake_of[i] = id;
         map.cover[i] = cover;
-    }
+        map.shore(mesh, i);
+        true
+    });
 }
 
-/// Floods closed basins as in wetter ages: what lies outside the present lake is a salt desert.
+/// Floods a closed basin as in wetter ages: what lies outside the present lake is a salt desert.
+#[allow(clippy::too_many_arguments)]
 fn spread_salt(
+    mesh: &SphereMesh,
     net: &Drainage,
     h: &[f32],
-    sinks: &[u32],
-    discharge: &[f32],
+    sink: usize,
+    inflow: f32,
     loss: impl Fn(usize) -> f32,
     climate: &ClimateState,
     map: &mut LakeMap,
 ) {
     // Half a cell at least: water always gathers at the lowest point.
-    let mut water: Vec<f32> = sinks
-        .iter()
-        .map(|&s| (WET_AGE_INFLOW * discharge[s as usize]).max(0.5 * loss(s as usize)))
-        .collect();
-    let mut basin = vec![NO_LAKE; map.salt.len()];
-    for (k, &s) in sinks.iter().enumerate() {
-        basin[s as usize] = k as u32;
-    }
-    for &c in &net.order {
-        let i = c as usize;
-        if basin[i] == NO_LAKE {
-            basin[i] = basin[net.receiver[i] as usize];
+    let mut water = (WET_AGE_INFLOW * inflow).max(0.5 * loss(sink));
+    flood_basin(mesh, net, sink, |i| {
+        if water <= 0.0 {
+            return false;
         }
-        let k = basin[i] as usize;
-        if k >= water.len() || water[k] <= 0.0 {
-            continue;
-        }
-        let flooded = (water[k] / loss(i)).min(1.0);
-        water[k] = if flooded < 1.0 { 0.0 } else { water[k] - loss(i) };
+        let flooded = (water / loss(i)).min(1.0);
+        water = if flooded < 1.0 { 0.0 } else { water - loss(i) };
         // It settles at the bottom, where fine cells tell it from the slopes around.
-        if map.cell_rad < BROAD_RAD && h[i] > h[sinks[k] as usize] + SALT_RISE_M {
-            continue;
+        if map.cell_rad < BROAD_RAD && h[i] > h[sink] + SALT_RISE_M {
+            return true;
         }
         let fresh = map.lake_at(i).is_some_and(|l| !l.closed);
         let dry = 1.0 - smoothstep(0.7, 1.0, precipitation_mm(climate.moisture[i]) / SALT_MAX_RAIN_MM);
@@ -321,10 +466,17 @@ fn spread_salt(
         if !fresh {
             map.salt[i] = flooded * dry * mild;
         }
-    }
+        true
+    });
 }
 
 impl LakeMap {
+    /// Marks a cell of a lake & those around it as near one.
+    fn shore(&mut self, mesh: &SphereMesh, cell: usize) {
+        self.near[cell] = true;
+        mesh.neighbors_of(cell).iter().for_each(|&nb| self.near[nb as usize] = true);
+    }
+
     /// Salt crust at `dir` in `[0, 1]`, with ragged edges. Arguments as in `sample`.
     pub fn salt_at(&self, mesh: &SphereMesh, noise: &Noise3D, dir: Vec3, nearest: usize, nyquist: f32) -> f32 {
         // The triangle around `dir` joins the nearest cell and two of its neighbors.
@@ -423,6 +575,70 @@ mod tests {
         p.mesh.subdivision = 6;
         p.climate.moisture_scale = moisture;
         WorldPipeline::new().generate(p)
+    }
+
+    /// The plain way: each pass from nothing, one cell after the other. Gives the lasting hollows & the water of each cell.
+    fn one_by_one(mesh: &SphereMesh, h: &[f32], rain: &[f32], loss: &impl Fn(usize) -> f32, net: &Drainage) -> (Vec<Vec<u32>>, Vec<f32>) {
+        let (mut hollow_of, mut hollows) = (vec![usize::MAX; h.len()], Vec::<Vec<u32>>::new());
+        for &c in net.order.iter().filter(|&&c| net.filled[c as usize] - h[c as usize] > MIN_DEPTH_M) {
+            let (i, r) = (c as usize, net.receiver[c as usize] as usize);
+            if hollow_of[r] == usize::MAX || net.filled[i] - net.filled[r] >= 0.5 {
+                hollow_of[i] = hollows.len();
+                hollows.push(vec![c]);
+            } else {
+                hollow_of[i] = hollow_of[r];
+                hollows[hollow_of[r]].push(c);
+            }
+        }
+        let depth = |cells: &[u32]| net.filled[cells[0] as usize] - cells.iter().map(|&c| h[c as usize]).fold(f32::MAX, f32::min);
+        hollows.retain(|cells| depth(cells) > LONE_DEPTH_M || (cells.len() > 1 && depth(cells) > 0.25 * LONE_DEPTH_M));
+        let mut water = rain.to_vec();
+        for &c in net.order.iter().rev() {
+            let (i, r) = (c as usize, net.receiver[c as usize] as usize);
+            if let Some(cells) = hollows.iter().find(|cells| cells[0] == c) {
+                let share = if cells.len() == 1 { open_cover(mesh, depth(cells), 1) } else { 1.0 };
+                water[i] = (water[i] - cells.iter().map(|&c| loss(c as usize)).fold(0.0, |a, b| a + b) * share).max(0.0);
+            }
+            if r != i && h[r] > 0.0 {
+                water[r] += water[i];
+            }
+        }
+        (hollows, water)
+    }
+
+    #[test]
+    fn water_follows_the_sinks_as_if_they_had_always_been_there() {
+        let (mesh, noise) = (SphereMesh::generate(6), Noise3D::new(5));
+        let h: Vec<f32> = mesh.positions.iter().map(|&p| noise.fbm(p, 6, 3.0, 2.1, 0.6) * 2500.0 + 300.0).collect();
+        let rain: Vec<f32> = (0..h.len()).map(|i| if h[i] > 0.0 { 0.1 + 0.01 * (i % 13) as f32 } else { 0.0 }).collect();
+        let loss = |i: usize| 0.9 + 0.1 * (i % 7) as f32;
+        let flood = Flood::new(&mesh, &h);
+        let mut flows = Flows::new(&mesh, &h, rain.clone(), loss, flood.ways());
+        let drained = flood.copy();
+        let mut sinks: Vec<u32> = Vec::new();
+        for pass in 0..5 {
+            let net = flood.drain(&sinks);
+            let (hollows, water) = one_by_one(&mesh, &h, &rain, &loss, &net);
+            assert!(flows.net.filled == net.filled && flows.net.receiver == net.receiver, "ways of pass {pass}");
+            assert!((0..h.len()).all(|i| h[i] <= 0.0 || flows.leaving(i) == water[i]), "water of pass {pass}");
+            let mut found: Vec<&Hollow> = flows.hollows.iter().filter(|b| b.lasts).collect();
+            found.sort_by_key(|b| net.rank(b.outlet as u32));
+            assert!(found.len() > 20 && found.iter().map(|b| &b.cells).eq(&hollows), "hollows of pass {pass}");
+
+            let new: Vec<u32> = found.iter().skip(pass).step_by(3).map(|b| b.bottom as u32).collect();
+            let gone: Vec<u32> = sinks.iter().copied().skip(pass).step_by(4).collect();
+            sinks.retain(|s| !gone.contains(s));
+            sinks.extend(new);
+            let moved = drained.change_sinks(&flood, &gone, &sinks, &mut flows.net);
+            flows.follow(&moved);
+        }
+
+        // Up the rivers
+        let (net, mut mouth) = (flood.drain(&sinks), (0..h.len() as u32).collect::<Vec<_>>());
+        for &c in net.order.iter().filter(|&&c| h[net.receiver[c as usize] as usize] > 0.0) {
+            mouth[c as usize] = mouth[net.receiver[c as usize] as usize];
+        }
+        assert!(up_rivers(&net, &net.land(), |i| i as u32, |i, below| below.unwrap_or(i as u32)) == mouth);
     }
 
     #[test]

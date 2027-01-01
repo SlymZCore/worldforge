@@ -82,8 +82,8 @@ pub(crate) fn color(noise: &Noise3D, at: [f64; 3], s: &SampledPoint, v: &View) -
     // Bare ground takes the color of the rocks it comes from, reddened by the sun of deserts.
     let warm = smoothstep(4.0, 18.0, t);
     let rock = weathered(s.rock.blend(400.0).color).map(|c| c as u8);
-    let dust = lerp_rgb([162, 150, 130], [222, 186, 136], warm);
-    let mut c = lerp_rgb(dust, rock, 0.38);
+    let dust = lerp_rgb([162, 150, 130], [230, 196, 146], warm);
+    let mut c = lerp_rgb(dust, rock, lerp(0.38, 0.26, warm));
     c = scale_rgb(c, 1.0 + 0.16 * patch);
     let tundra = lerp_rgb([124, 116, 92], [92, 92, 62], smoothstep(0.15, 0.5, m));
 
@@ -91,7 +91,7 @@ pub(crate) fn color(noise: &Noise3D, at: [f64; 3], s: &SampledPoint, v: &View) -
     let grass = lerp_rgb(lerp_rgb([166, 150, 104], [116, 126, 66], smoothstep(0.22, 0.55, m)), lerp_rgb([172, 148, 94], [112, 122, 56], smoothstep(0.22, 0.55, m)), warm);
     let grass = lerp_rgb(tundra, grass, smoothstep(0.0, 6.0, t));
     let grass = lerp_rgb(grass, scale_rgb(v.woods.meadow, 0.88), 0.75);
-    c = lerp_rgb(c, scale_rgb(grass, 1.0 + 0.14 * patch), by_hand(smoothstep(0.13, 0.34, m + 0.09 * patch), s.hand.grass));
+    c = lerp_rgb(c, scale_rgb(grass, 1.0 + 0.14 * patch), by_hand(smoothstep(0.20, 0.38, m + 0.06 * patch), s.hand.grass));
     // The colors of the map, but darker: from above, crowns hide their own shade.
     let woods = scale_rgb(v.woods.trees, 0.86);
     let trees = v.woods.canopy * (1.0 - smoothstep(0.55, 0.75, v.slope));

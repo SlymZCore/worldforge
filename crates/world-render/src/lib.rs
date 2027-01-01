@@ -1,4 +1,6 @@
 mod beach;
+#[cfg(not(feature = "kernel"))]
+pub mod blocks;
 pub mod flat_map;
 mod geology;
 mod light;

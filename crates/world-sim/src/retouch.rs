@@ -2,7 +2,7 @@
 //!
 //! Rain, plates & erosion know nothing of it: the ground is as the user wants it, and water makes do with it.
 
-use crate::erosion::route_drainage;
+use crate::erosion::Flood;
 use rayon::prelude::*;
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -34,6 +34,10 @@ pub fn retouch(mesh: &SphereMesh, params: &WorldParams, edits: &[Stroke], elevat
     let touch = |p: Vec3| hand.at([p.x, p.y, p.z].map(f64::from), nyquist);
     // Smaller than a cell, a stroke only counts for its share of it.
     let lifts: Vec<f32> = mesh.positions.par_iter().map(|&p| {
+        // `nears` looks further than these rings, but on the widest cells.
+        if mesh.avg_edge_rad < 0.03 && !hand.nears(p) {
+            return 0.0;
+        }
         let (east, north) = p.tangent_basis();
         let ring = |count: usize, far: f32| {
             (0..count).map(move |k| {
@@ -53,7 +57,7 @@ pub fn retouch(mesh: &SphereMesh, params: &WorldParams, edits: &[Stroke], elevat
     raise_pits(mesh, before, &mut h);
     // A hill beside a river must not flood the plain above it, nor rough ground be a crowd of ponds: silt makes up for
     // small dams. What was dug stays a hollow, and so do those of before.
-    let (former, full) = (route_drainage(mesh, before, &[]).filled, route_drainage(mesh, &h, &[]).filled);
+    let (former, full) = (Flood::new(mesh, before).filled(), Flood::new(mesh, &h).filled());
     h.par_iter_mut().enumerate().filter(|(_, h)| **h > 0.0).for_each(|(i, h)| {
         let depth = full[i] - *h;
         if depth > 2.0 && own[i].dug_m < 1.0 && (own[i].rough > 0.05 || former[i] - before[i] < 1.0) {
@@ -103,7 +107,7 @@ fn dry_flats(mesh: &SphereMesh, own: &[Touch], h: &mut [f32]) {
     if next.is_empty() {
         return;
     }
-    let full = route_drainage(mesh, h, &[]).filled;
+    let full = Flood::new(mesh, h).filled();
     while let Some(i) = next.pop() {
         for &nb in mesh.neighbors_of(i as usize) {
             let j = nb as usize;
@@ -227,11 +231,11 @@ mod tests {
         let pole = mesh.nearest_cell(Vec3::Y);
         let own: Vec<Touch> = (0..h.len()).map(|i| Touch { dug_m: if i == pole { 200.0 } else { 0.0 }, ..Touch::default() }).collect();
         for i in (0..h.len()).filter(|&i| flat(mesh.positions[i])) {
-            h[i] = route_drainage(&mesh, &h, &[]).filled[i] - 2.4;
+            h[i] = Flood::new(&mesh, &h).filled()[i] - 2.4;
         }
         h[pole] = 5.0;
         dry_flats(&mesh, &own, &mut h);
-        let full = route_drainage(&mesh, &h, &[]).filled;
+        let full = Flood::new(&mesh, &h).filled();
         let wet: Vec<usize> = (0..h.len()).filter(|&i| h[i] > 0.0 && full[i] - h[i] > 2.0).collect();
         assert_eq!(wet, [pole]);
     }

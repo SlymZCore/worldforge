@@ -17,16 +17,19 @@
 //! where they first meet the sea as it is drawn (see `mouths`).
 
 use crate::erosion::{evaporation_capacity_mm, Drainage};
-use crate::lakes::WaterBalance;
+use crate::lakes::{down_rivers, up_rivers, up_rivers_f32, zeros, WaterBalance};
 use crate::mouths::{Coast, Delta, Shore};
 use crate::refine::BROAD_RAD;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use crate::streams::{Segments, Bank, Soil, Tree, SPACING};
 use crate::tectonics::HEIGHTS;
-use std::sync::OnceLock;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+use world_core::lanes::{Lanes, Number};
 use world_core::math::{lerp, smoothstep, Vec3};
-use world_core::noise::Noise3D;
+use world_core::noise::{Noise3D, LANES};
 use world_core::state::precipitation_mm;
 use world_core::{ClimateState, ElevationState, ErosionTraces, SphereMesh};
 
@@ -598,28 +601,25 @@ fn turns(run: f32, size: f32) -> f32 {
 ///
 /// The altitude of a cell is a mean between summits & valleys: rivers run near the lowest ground.
 pub fn grade_beds(mesh: &SphereMesh, h: &[f32], rugged: &[f32], water: &mut WaterBalance, radius_m: f32) -> Vec<f32> {
-    let mut bed = vec![0.0f32; h.len()];
     // The finer the cells, the less they hide: relief grows as the square root of distances, more or less.
     let below = 0.66 * (mesh.avg_edge_rad / BROAD_RAD).min(1.0).powf(0.55);
-    let mut lake_set = vec![false; water.lakes.lakes.len()];
-    for &c in &water.drainage.order {
-        let i = c as usize;
-        let r = water.drainage.receiver[i] as usize;
-        let lake = water.lakes.lake_index(i);
-        if let Some(k) = lake.filter(|&k| lake_set[k]) {
-            // Still water: the whole lake lies at the level of its outlet, or of its bottom.
-            bed[i] = water.lakes.lakes[k].surface_m.max(if r == i { 0.0 } else { bed[r] });
-            continue;
+    let (net, lakes) = (&water.drainage, &water.lakes);
+    let surfaces: Vec<AtomicU32> = zeros(lakes.lakes.len());
+    let bed = up_rivers_f32(net, &net.land(), 0.0, |i, downstream| {
+        let r = net.receiver[i] as usize;
+        let lake = lakes.lake_index(i);
+        if let Some(level) = downstream.filter(|_| lake.is_some() && lakes.lake_index(r) == lake) {
+            return level; // Still water: the whole lake lies at the level of its outlet, or of its bottom.
         }
         // Small rivers hang above the deep valleys of large ones.
         // On fine cells, each of the smallest streams has one of its own: as deep as the others, they would groove the land.
         let size = water.discharge[i].sqrt();
         let sunk = if mesh.avg_edge_rad < BROAD_RAD { lerp(0.10, 1.0, smoothstep(0.0010, 0.0085, size)) } else { lerp(0.50, 1.0, smoothstep(0.002, 0.012, size)) };
         let valley = h[i] * (1.0 - below * rugged[i] * sunk) - 4.0;
-        bed[i] = if r == i {
+        let bed = if r == i {
             valley.max(1.0)
         } else {
-            let next_m = if h[r] <= 0.0 { 0.5 } else { bed[r] };
+            let next_m = downstream.unwrap_or(0.5);
             let run = (mesh.positions[i] - mesh.positions[r]).length() * radius_m;
             let size = water.discharge[i].sqrt().max(SIZE_STREAM);
             // Mountain streams stay steeper than balance: rock resists.
@@ -629,11 +629,46 @@ pub fn grade_beds(mesh: &SphereMesh, h: &[f32], rugged: &[f32], water: &mut Wate
             valley.min(graded.max(valley - canyon)).max(next_m + 0.5)
         };
         if let Some(k) = lake {
-            lake_set[k] = true;
-            water.lakes.lakes[k].surface_m = bed[i];
+            surfaces[k].store(bed.to_bits(), Relaxed);
         }
-    }
+        bed
+    });
+    water.lakes.lakes.iter_mut().zip(surfaces).for_each(|(lake, m)| lake.surface_m = f32::from_bits(m.into_inner()));
     bed
+}
+
+/// What `RiverNetwork::build` has worked out for each cell. The next network of the same world takes it again wherever
+/// the brush has changed nothing.
+pub struct Workings {
+    /// Tells apart what the ground, then the rivers of each cell are made from.
+    ground_of: Vec<u64>,
+    river_of: Vec<u64>,
+    ground: Vec<(f32, f32)>,
+    /// Ways of the rivers that end in each cell, by cell
+    ends: Vec<(usize, Arc<Vec<Vec<Reach>>>)>,
+    /// Their deltas, and the cells of the rivers whose own were there before, around
+    mouths: Vec<(Vec<usize>, Option<Arc<Mouth>>)>,
+}
+
+/// Delta of a river, its main course once there, its arms & the cells that it reaches.
+type Mouth = (Delta, Vec<Reach>, Vec<Reach>, Vec<usize>);
+
+/// Adds `v` to what tells something apart.
+#[inline]
+fn told(by: u64, v: u32) -> u64 {
+    let by = (by ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    by ^ (by >> 32)
+}
+
+/// How many rings of cells separate each cell from the closest of `from`, up to `most`.
+fn rings_to(mesh: &SphereMesh, from: impl Iterator<Item = usize>, most: u8) -> Vec<u8> {
+    let rings: Vec<AtomicU8> = (0..mesh.cell_count()).into_par_iter().map(|_| AtomicU8::new(u8::MAX)).collect();
+    let free = |i: usize, ring: u8| rings[i].load(Relaxed) == u8::MAX && rings[i].swap(ring, Relaxed) == u8::MAX;
+    let mut last: Vec<usize> = from.filter(|&i| free(i, 0)).collect();
+    for ring in 1..=most {
+        last = last.par_iter().flat_map_iter(|&i| mesh.neighbors_of(i)).map(|&nb| nb as usize).filter(|&nb| free(nb, ring)).collect();
+    }
+    rings.into_iter().map(AtomicU8::into_inner).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -713,6 +748,7 @@ fn wetness(local: f32, yields: f32) -> f32 {
 }
 
 impl RiverNetwork {
+    /// `former` is a network of the same world, but for what was changed by hand.
     pub fn build(
         mesh: &SphereMesh,
         coast: Coast,
@@ -724,34 +760,26 @@ impl RiverNetwork {
         graded: &[f32],
         rugged: &[f32],
         radius_m: f32,
-    ) -> Self {
+        former: Option<(&Self, &Workings)>,
+    ) -> (Self, Workings) {
         let drainage = &water.drainage;
-        let discharge = water.discharge.clone();
+        let discharge: Vec<f32> = water.discharge.par_iter().copied().collect();
         let n = mesh.cell_count();
         let h = &elev.elevation_m;
         let cell_rad = mesh.avg_edge_rad;
 
         // Channels do not run through exact cell centers, which would reveal the mesh.
-        let node: Vec<Vec3> = (0..n).map(|i| node_of(mesh, i, drainage.receiver[i] as usize == i)).collect();
+        let node: Vec<Vec3> = (0..n).into_par_iter().map(|i| node_of(mesh, i, drainage.receiver[i] as usize == i)).collect();
         let middle = |a: usize, b: usize| (node[a] + node[b]) * 0.5;
 
-        let mut donors: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for &c in &drainage.order {
-            if drainage.receiver[c as usize] != c && discharge[c as usize].sqrt() > SIZE_DRY {
-                donors[drainage.receiver[c as usize] as usize].push(c);
-            }
-        }
+        let donors = Donors::of(mesh, drainage, |d| discharge[d].sqrt() > SIZE_DRY);
+        let (land, awaited) = (drainage.land(), zeros::<AtomicU8>(n));
 
         let has_river = |i: usize| h[i] > 0.0 && discharge[i].sqrt() > SIZE_STREAM;
-        let strahler = strahler_orders(drainage, h, has_river);
-        let mut basin: Vec<u32> = (0..n as u32).collect();
-        for &c in &drainage.order {
-            let r = drainage.receiver[c as usize] as usize;
-            if h[r] > 0.0 {
-                basin[c as usize] = basin[r];
-            }
-        }
+        let strahler = strahler_orders(mesh, drainage, &land, &awaited, has_river);
+        let basin = up_rivers(drainage, &land, |i| i as u32, |i, downstream| downstream.unwrap_or(i as u32));
         let plain: Vec<f32> = (0..n)
+            .into_par_iter()
             .map(|i| {
                 if !has_river(i) {
                     return 0.0;
@@ -766,16 +794,17 @@ impl RiverNetwork {
         // Fjords: glacial valleys of hilly coasts, dug below sea level from the shore inland.
         let fjord_cells = (f32::from(FJORD_CELLS) * cell_rad.max(BROAD_RAD) / cell_rad) as u8;
         let mut sea_reach = vec![0u8; n];
-        for &c in &drainage.order {
-            let i = c as usize;
-            let r = drainage.receiver[i] as usize;
-            let next = if h[r] <= 0.0 { fjord_cells } else { sea_reach[r].saturating_sub(1) };
+        let flooded = |i: usize| {
             let hilly = h[i] < 1800.0
                 && mesh.neighbors_of(i).iter().any(|&nb| h[nb as usize] > 500.0)
                 && water.lakes.lake_at(i).is_none();
-            if next > 0 && r != i && traces.glacial[i] > 0.35 && climate.temperature_c[i] < FJORD_MAX_C && hilly {
-                sea_reach[i] = next;
-            }
+            traces.glacial[i] > 0.35 && climate.temperature_c[i] < FJORD_MAX_C && hilly
+        };
+        let mouths = land.par_iter().map(|&c| c as usize).filter(|&i| h[drainage.receiver[i] as usize] <= 0.0 && flooded(i));
+        let mut last: Vec<usize> = mouths.collect();
+        for reach in (1..=fjord_cells).rev() {
+            last.iter().for_each(|&i| sea_reach[i] = reach);
+            last = last.iter().flat_map(|&i| drainage.donors(mesh, i)).filter(|&i| flooded(i)).collect();
         }
         let bed = |i: usize| match sea_reach[i] {
             0 => graded[i],
@@ -787,85 +816,118 @@ impl RiverNetwork {
         // Altitude of the river of each cell where it leaves it, and at its center. The means of cells ~60 km apart
         // lie far above the hollows that the maps draw: the bed comes down into them, as far as the next cell lets it.
         let to_map = |p: Vec3| drawn_at(cell_rad, &coast.meander, p, COURSE_NYQUIST);
-        let drawn_m = |p: Vec3, near: usize| coast.ground_m(mesh, to_map(p), near).max(1.0);
+        // Each point comes with a cell close to it. Where nobody needs to know, `None` stands for a high ground.
+        let drawn_m = |points: &[Option<(Vec3, usize)>]| -> Vec<f32> {
+            let (mut at, mut near): (Vec<Vec3>, Vec<usize>) = points.iter().flatten().copied().unzip();
+            drawn_all(cell_rad, &coast.meander, &mut at, COURSE_NYQUIST);
+            let mut ground_m = vec![0.0; at.len()];
+            coast.grounds(mesh, &at, &mut near, &mut ground_m);
+            let mut ground_m = ground_m.into_iter();
+            points.iter().map(|p| p.and_then(|_| ground_m.next()).map_or(FAR_M, |m| m.max(1.0))).collect()
+        };
         // The water of a lake keeps its level, and fjords are the sea itself.
         let still = |i: usize| water.lakes.lake_at(i).is_some() || sea_reach[i] > 0;
-        let ground: Vec<(f32, f32)> = (0..n).into_par_iter().map(|i| {
-            let r = drainage.receiver[i] as usize;
-            if h[i] <= 0.0 || still(i) { (FAR_M, FAR_M) } else { (drawn_m(node[i], i), if r == i { FAR_M } else { drawn_m(middle(i, r), i) }) }
+        let ground_of: Vec<u64> = (0..n).into_par_iter().map(|i| {
+            // The drop is that of the region, and may come from further than the rings below.
+            [h[i].to_bits(), coast.lift_m(i).to_bits(), coast.drop_m(i).to_bits(), drainage.receiver[i], still(i) as u32].into_iter().fold(0, told)
         }).collect();
-        let mut outlet_m = vec![1.0f32; n];
-        for &c in &drainage.order {
-            let i = c as usize;
+        // Cells where the ground is not that of the former network, and how far the others are from them
+        let moved = former.map(|(rivers, past)| {
+            let balls = coast.hand.apart(&rivers.coast.hand);
+            let under = |i: usize| balls.iter().any(|b| (mesh.positions[i] - b.0).length() < b.1 + 2.0 * cell_rad);
+            let mut moved: Vec<bool> = (0..n).into_par_iter().map(|i| ground_of[i] != past.ground_of[i] || under(i)).collect();
+            coast.pools.apart(&rivers.coast.pools, mesh).into_iter().for_each(|i| moved[i] = true);
+            moved
+        });
+        let rings = moved.as_ref().map(|moved| rings_to(mesh, (0..n).filter(|&i| moved[i]), GROUND_RINGS));
+        let mut ground = vec![(0.0f32, 0.0f32); n];
+        ground.par_chunks_mut(BLOCK).enumerate().for_each(|(block, ground)| {
+            let known = |i: usize| former.filter(|_| rings.as_ref().is_some_and(|r| r[i] == u8::MAX)).map(|(_, past)| past.ground[i]);
+            let cells = || (block * BLOCK..n).take(ground.len());
+            let points: Vec<Option<(Vec3, usize)>> = cells().flat_map(|i| {
+                let r = drainage.receiver[i] as usize;
+                let drawn = h[i] > 0.0 && !still(i) && known(i).is_none();
+                [drawn.then(|| (node[i], i)), (drawn && r != i).then(|| (middle(i, r), i))]
+            }).collect();
+            let found: Vec<(f32, f32)> = drawn_m(&points).chunks(2).zip(cells()).map(|(m, i)| known(i).unwrap_or((m[0], m[1]))).collect();
+            ground.copy_from_slice(&found);
+        });
+        let outlet_m = up_rivers_f32(drainage, &land, 1.0, |i, downstream| {
             let r = drainage.receiver[i] as usize;
             if r == i {
-                outlet_m[i] = bed(i).min(ground[i].0);
-            } else if h[r] > 0.0 {
-                let mean = 0.5 * (bed(i) + bed(r));
-                outlet_m[i] = if still(i) || still(r) { mean } else { mean.min(ground[i].1).max(outlet_m[r]) };
+                return bed(i).min(ground[i].0);
             }
-        }
-        let halfway: Vec<f32> = (0..n).map(|i| {
+            let Some(next_m) = downstream else { return 1.0 };
+            let mean = 0.5 * (bed(i) + bed(r));
+            if still(i) || still(r) { mean } else { mean.min(ground[i].1).max(next_m) }
+        });
+        let halfway: Vec<f32> = (0..n).into_par_iter().map(|i| {
             if still(i) { return bed(i); }
             donors[i].iter().map(|&d| outlet_m[d as usize]).fold(bed(i).min(ground[i].0), f32::min).max(outlet_m[i])
         }).collect();
 
         // What a river carries today: the rain of humid lands, less what deserts drink on its way.
-        let mut local = discharge.clone();
-        for &c in &drainage.order {
-            let r = drainage.receiver[c as usize] as usize;
-            if r != c as usize && h[r] > 0.0 {
-                local[r] -= discharge[c as usize];
-            }
-        }
+        let local: Vec<f32> = (0..n).into_par_iter().map(|i| {
+            if h[i] > 0.0 { drainage.donors(mesh, i).fold(discharge[i], |left, d| left - discharge[d]) } else { discharge[i] }
+        }).collect();
 
-        let aridity = |i: usize| precipitation_mm(climate.moisture[i]) / evaporation_capacity_mm(climate.temperature_c[i]);
-        let humid: Vec<f32> = (0..n).map(|i| smoothstep(PERENNIAL.0, PERENNIAL.1, aridity(i))).collect();
-        let soaked: Vec<f32> = (0..n).map(|i| smoothstep(1.1, 2.0, aridity(i))).collect();
-        let mut perennial: Vec<f32> = (0..n).map(|i| local[i].max(0.0) * humid[i]).collect();
+        let aridity: Vec<f32> = (0..n).into_par_iter().map(|i| precipitation_mm(climate.moisture[i]) / evaporation_capacity_mm(climate.temperature_c[i])).collect();
+        let aridity = |i: usize| aridity[i];
+        let humid: Vec<f32> = (0..n).into_par_iter().map(|i| smoothstep(PERENNIAL.0, PERENNIAL.1, aridity(i))).collect();
+        let soaked: Vec<f32> = (0..n).into_par_iter().map(|i| smoothstep(1.1, 2.0, aridity(i))).collect();
+        // What the sun takes back in each cell: a depth of water, and a share of the river.
+        let steps = mesh.avg_edge_rad / 0.0094;
+        let drunk = 1.0 - (1.0 - DESERT_SHARE).powf(steps);
+        let losses = |i: usize| {
+            let dry = 1.0 - smoothstep(0.20, 0.65, aridity(i));
+            (DESERT_LOSS_M * mesh.areas[i] * dry, drunk * dry)
+        };
         // Share of its own rain that each cell gives to its river.
-        let mut yields = vec![0.0f32; n];
-        for &c in drainage.order.iter().rev() {
-            let i = c as usize;
-            let thirst = DESERT_LOSS_M * mesh.areas[i] * (1.0 - smoothstep(0.20, 0.65, aridity(i)));
-            let steps = mesh.avg_edge_rad / 0.0094;
-            let drunk = (1.0 - (1.0 - DESERT_SHARE).powf(steps)) * (1.0 - smoothstep(0.20, 0.65, aridity(i)));
-            yields[i] = ((local[i].max(0.0) * humid[i] * (1.0 - drunk) - thirst) / local[i].max(1e-12)).clamp(0.0, 1.0);
-            perennial[i] = (perennial[i] * (1.0 - drunk) - thirst).clamp(0.0, discharge[i].max(0.0));
-            let r = drainage.receiver[i] as usize;
-            if r != i && h[r] > 0.0 {
-                perennial[r] += perennial[i];
-            }
-        }
+        let yields: Vec<f32> = (0..n).into_par_iter().map(|i| {
+            if h[i] <= 0.0 || land.is_empty() { return 0.0; }
+            let (thirst, drunk) = losses(i);
+            ((local[i].max(0.0) * humid[i] * (1.0 - drunk) - thirst) / local[i].max(1e-12)).clamp(0.0, 1.0)
+        }).collect();
+        let perennial: Vec<AtomicU32> = zeros(n);
+        down_rivers(drainage, &land, &awaited, |i| {
+            let (thirst, drunk) = losses(i);
+            let brought = drainage.donors(mesh, i).rev().map(|d| f32::from_bits(perennial[d].load(Relaxed)));
+            let water = brought.fold(local[i].max(0.0) * humid[i], |sum, w| sum + w);
+            perennial[i].store((water * (1.0 - drunk) - thirst).clamp(0.0, discharge[i].max(0.0)).to_bits(), Relaxed);
+        });
+        let perennial: Vec<f32> = perennial.into_iter().map(|w| f32::from_bits(w.into_inner())).collect();
         let wet: Vec<f32> = (0..n)
+            .into_par_iter()
             .map(|i| presence(perennial[i].sqrt()))
             .collect();
 
         // Shape of the channel: meanders are counted from the mouth, so that reaches join in phase.
-        let mut phase = vec![0.0f32; n];
-        let mut sinuous = vec![0.0f32; n];
-        let mut braided = vec![0.0f32; n];
-        for &c in &drainage.order {
-            let i = c as usize;
+        let length = |i: usize| (node[i] - node[drainage.receiver[i] as usize]).length();
+        let phase = up_rivers_f32(drainage, &land, 0.0, |i, downstream| {
             let r = drainage.receiver[i] as usize;
             if r == i {
-                continue;
+                return 0.0;
             }
-            let run = (node[i] - node[r]).length();
-            let size = discharge[i].sqrt();
             let today = |i: usize| perennial[i].sqrt().max(0.0015);
             let width = 2.0 * HALF_WIDTH * if h[r] > 0.0 { 0.5 * (today(i) + today(r)) } else { today(i) };
-            phase[i] = phase[r] + turns(run, 0.5 * width / HALF_WIDTH);
+            downstream.unwrap_or(0.0) + turns(length(i), 0.5 * width / HALF_WIDTH)
+        });
+        let (sinuous, braided): (Vec<f32>, Vec<f32>) = (0..n).into_par_iter().map(|i| {
+            let r = drainage.receiver[i] as usize;
+            if r == i {
+                return (0.0, 0.0);
+            }
+            let size = discharge[i].sqrt();
             let flow = (discharge[i] * radius_m * radius_m / 31_557_600.0).max(1.0);
-            let fall = (bed(i) - bed(r).max(0.0)).max(0.0) / (run * radius_m).max(1.0);
+            let fall = (bed(i) - bed(r).max(0.0)).max(0.0) / (length(i) * radius_m).max(1.0);
             // 1 at the threshold between meanders & braids.
             let steep = fall / (0.012 * flow.powf(-0.44));
-            sinuous[i] = (1.0 - smoothstep(0.5, 2.0, steep)) * (1.0 - 0.7 * rugged[i]);
-            braided[i] = smoothstep(1.2, 3.0, steep)
+            let braided = smoothstep(1.2, 3.0, steep)
                 * (1.0 - smoothstep(10.0, 40.0, steep))
                 * smoothstep(0.010, 0.018, size)
                 * (1.0 - 0.8 * rugged[i]);
-        }
+            ((1.0 - smoothstep(0.5, 2.0, steep)) * (1.0 - 0.7 * rugged[i]), braided)
+        }).unzip();
         let shape = |a: usize, b: usize| {
             let b = if h[b] <= 0.0 { a } else { b };
             (0.5 * (sinuous[a] + sinuous[b]), 0.5 * (braided[a] + braided[b]))
@@ -927,10 +989,29 @@ impl RiverNetwork {
             h[i] > 0.0 && r != i && h[r] <= 0.0 && sea_reach[i] == 0 && discharge[i].sqrt() > SIZE_DRY
         };
         let to_course = |p: Vec3| (p + bend(cell_rad, &coast.meander, p, None, COURSE_NYQUIST)).normalize();
-        let ends: Vec<(usize, Vec<Vec<Reach>>)> = (0..n)
+        // Deltas keep their size, whatever that of cells.
+        let unit = cell_rad.max(BROAD_RAD);
+        let river_of: Vec<u64> = (0..n).into_par_iter().map(|i| {
+            let of = [drainage.filled[i], discharge[i], outlet_m[i], halfway[i], perennial[i], phase[i], sinuous[i], braided[i], plain[i], rugged[i], climate.temperature_c[i], climate.moisture[i]];
+            of.into_iter().map(f32::to_bits).chain([strahler[i].into(), sea_reach[i].into()]).fold(ground_of[i], told)
+        }).collect();
+        // Rings of cells around each one where nothing has changed, neither the ground nor the rivers
+        let delta_rings = (f32::from(DELTA_RINGS) * unit / cell_rad).ceil() as u8;
+        let calm = former.zip(moved).map(|((_, past), moved)| {
+            rings_to(mesh, (0..n).filter(|&i| moved[i] || river_of[i] != past.river_of[i]), delta_rings)
+        });
+        // The former network, if it has the same within so many rings of a cell
+        let same = |i: usize, rings: u8| former.filter(|_| calm.as_ref().is_some_and(|c| c[i] > rings));
+        let former_end = |i: usize, rings: u8| same(i, rings).and_then(|(_, d)| Some((d, d.ends.binary_search_by_key(&i, |e| e.0).ok()?)));
+        let last_cells: Vec<usize> = (0..n).into_par_iter().filter(|&i| ends_here(i)).collect();
+        let ends: Vec<(usize, Arc<Vec<Vec<Reach>>>)> = last_cells
             .into_par_iter()
-            .filter(|&i| ends_here(i))
+            // Each one takes long: threads share them a few at a time.
+            .with_max_len(8)
             .map(|i| {
+                if let Some((past, k)) = former_end(i, END_RINGS) {
+                    return past.ends[k].clone();
+                }
                 let inflow = inflow_of(i);
                 let ways = ways_down(&Shore::around(&coast, mesh, i), &inflow, &|from| match from {
                     Some(d) => {
@@ -1001,6 +1082,8 @@ impl RiverNetwork {
                     });
                     let end_bed_m = trunk.map_or(1.0, |t| t.bed_m).min(start.bed_m);
                     let half_bed_m = if trunk.is_some() { 0.5 * (start.bed_m + end_bed_m) } else { halfway[i].clamp(end_bed_m, start.bed_m) };
+                    let mut ground_m = vec![0.0; line.len()];
+                    coast.grounds(mesh, &line, &mut vec![i; line.len()], &mut ground_m);
                     let mut stations: Vec<Station> = Vec::with_capacity(steps + 1);
                     for (j, &at) in line.iter().enumerate() {
                         let t = j as f32 / steps as f32;
@@ -1019,7 +1102,7 @@ impl RiverNetwork {
                         let bed_m = met.filter_map(|w| w.from).map(|d| outlet_m[d]).fold(bed_m, f32::min);
                         // It comes down with the ground: lowlands would see it pass on a dyke.
                         let bed_m = stations.last().map_or(bed_m, |above| {
-                            bed_m.min(coast.ground_m(mesh, at, i).max(1.0)).min(above.bed_m).max(end_bed_m)
+                            bed_m.min(ground_m[j].max(1.0)).min(above.bed_m).max(end_bed_m)
                         });
                         stations.push(Station {
                             pos,
@@ -1046,162 +1129,215 @@ impl RiverNetwork {
                     }
                     laid.push(reaches);
                 }
-                (i, laid)
+                (i, Arc::new(laid))
             })
             .collect();
 
         crate::stop::check();
         // Deltas: large rivers laden with sediment push that shore outwards, the largest first.
         let mut mouths: HashMap<usize, Vec<(Vec3, usize)>> = HashMap::new();
-        for (i, laid) in &ends {
-            for ends in laid.iter().filter_map(|way| way.last()).filter(|r| r.stations[0].inland == 0.0 && r.bounds.size > SIZE_STREAM) {
-                let at = to_map(ends.stations[0].pos);
-                mouths.entry(mesh.nearest_cell_from(at, *i)).or_default().push((at, *i));
-            }
-        }
+        let found: Vec<(usize, Vec3, usize)> = ends.par_iter().flat_map_iter(|(i, laid)| {
+            let last = laid.iter().filter_map(|way: &Vec<Reach>| way.last()).filter(|r| r.stations[0].inland == 0.0 && r.bounds.size > SIZE_STREAM);
+            last.map(|r| { let at = to_map(r.stations[0].pos); (mesh.nearest_cell_from(at, *i), at, *i) })
+        }).collect();
+        found.into_iter().for_each(|(cell, at, i)| mouths.entry(cell).or_default().push((at, i)));
         let mut deltas: Vec<Delta> = Vec::new();
-        let mut delta_of: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut delta_of: Vec<Vec<u32>> = (0..n).into_par_iter().map(|_| Vec::new()).collect();
         let mut ends_in_delta = vec![false; n];
-        let mut last_courses = HashMap::new();
-        // Reaches that end rivers, by the cell they lie in.
-        let mut placed: Vec<Vec<Reach>> = vec![Vec::new(); n];
         let mut largest: Vec<usize> = (0..ends.len()).collect();
         largest.sort_by(|&a, &b| discharge[ends[b].0].total_cmp(&discharge[ends[a].0]).then(a.cmp(&b)));
-        let mut place = |reach: &Reach, near: usize| placed[mesh.nearest_cell_from(reach.bounds.mid.normalize(), near)].push(reach.clone());
-        for (i, laid) in largest.into_iter().map(|k| &ends[k]) {
+        // How far deltas matter to each other
+        let nearby = |i: usize| near_cells(mesh, i, (2.0 * unit / cell_rad).round() as usize);
+        // `built` are the deltas already there around.
+        let build = |(i, laid): &(usize, Arc<Vec<Vec<Reach>>>), built: &[&Delta]| -> Option<Arc<Mouth>> {
             let i = *i;
-            let mut laid = laid.clone();
             let size = discharge[i].sqrt();
             let laden = size > SIZE_DELTA && perennial[i].sqrt() > 0.5 * SIZE_DELTA && traces.glacial[i] <= 0.3 && h[i] <= 500.0
                 && hash01(i as u32 ^ 0x0DE17A) < DELTA_SHARE + smoothstep(0.03, 0.05, size);
-            if let Some(stem) = laid.first_mut().filter(|s| laden && s.len() > 1 && s[s.len() - 1].stations[0].inland == 0.0) {
-                // Deltas keep their size, whatever that of cells.
-                let unit = cell_rad.max(BROAD_RAD);
-                let grown = smoothstep(SIZE_DELTA, 0.055, size);
-                let (mouth, sea) = (stem[stem.len() - 1].stations[0], stem.len() - 1);
-                // Its arms part from the river itself.
-                let head = lerp(DELTA_HEAD.0, DELTA_HEAD.1, grown) * unit;
-                // Across fine cells, the river that they part from comes from further up.
-                let mut upper: Vec<Reach> = Vec::new();
-                let mut below = i;
-                while unit > cell_rad && upper.len() < 6 && (stem[0].stations[0].pos - mouth.pos).length().max(upper.last().map_or(0.0, |r| (r.stations[0].pos - mouth.pos).length())) <= head {
-                    let Some(&c) = inflow_of(below).first() else { break };
-                    let Some(&main) = inflow_of(c).first() else { break };
-                    upper.push(Reach::curve(entry(main, c), node[c], entry(c, below)));
-                    below = c;
+            let mut stem = laid.first().filter(|s| laden && s.len() > 1 && s[s.len() - 1].stations[0].inland == 0.0)?.clone();
+            let grown = smoothstep(SIZE_DELTA, 0.055, size);
+            let (mouth, sea) = (stem[stem.len() - 1].stations[0], stem.len() - 1);
+            // Its arms part from the river itself.
+            let head = lerp(DELTA_HEAD.0, DELTA_HEAD.1, grown) * unit;
+            // Across fine cells, the river that they part from comes from further up.
+            let mut upper: Vec<Reach> = Vec::new();
+            let mut below = i;
+            while unit > cell_rad && upper.len() < 6 && (stem[0].stations[0].pos - mouth.pos).length().max(upper.last().map_or(0.0, |r| (r.stations[0].pos - mouth.pos).length())) <= head {
+                let Some(&c) = inflow_of(below).first() else { break };
+                let Some(&main) = inflow_of(c).first() else { break };
+                upper.push(Reach::curve(entry(main, c), node[c], entry(c, below)));
+                below = c;
+            }
+            let (fork, _) = stem[..sea].iter().rev().chain(&upper).flat_map(|r| [0.75, 0.5, 0.25, 0.0].map(|t| r.crossing(t)))
+                .find(|(s, _)| (s.pos - mouth.pos).length() > head)
+                .unwrap_or_else(|| upper.last().unwrap_or(&stem[0]).crossing(0.0));
+            let shore = Shore::as_wide(&coast, mesh, i, unit);
+            let others: Vec<Vec3> = nearby(i).iter().filter_map(|c| mouths.get(c)).flatten().filter(|m| m.1 != i || (m.0 - to_map(mouth.pos)).length() > 1e-6).map(|m| m.0).collect();
+            let advance = lerp(DELTA_ADVANCE.0, DELTA_ADVANCE.1, grown);
+            let arms = 2 + (2.6 * grown + hash01(i as u32 ^ 0xA7)) as usize;
+            let far = (fork.pos - mouth.pos).length() > 0.05 * unit;
+            let delta = far.then(|| Delta::build(&shore, to_map(fork.pos), to_map(mouth.pos), advance, arms, &others, built)).flatten()?;
+            // Its arms end where the land does, as the maps draw it.
+            let tip = |angle: f32| {
+                let (from, to) = delta.edges(angle);
+                let land = |r: f32| {
+                    let p = delta.at(r, angle);
+                    let ground = coast.ground_m(mesh, p, i);
+                    let built = delta.cover(p, |p| ragged_edge(&coast.meander, p, unit, COURSE_NYQUIST)).0;
+                    ground + (3.0 - ground).max(0.0) * built > 0.0
+                };
+                (0..=60).map(|k| lerp(1.1 * to, from, k as f32 / 60.0)).find(|&r| land(r)).unwrap_or(to)
+            };
+            for r in &mut stem[..sea] {
+                r.stations.iter_mut().for_each(|s| { s.flare *= 0.25; s.salt = 0.0; });
+            }
+            let from = Station { flare: 0.25 * mouth.flare, salt: 0.0, ..mouth };
+            // In several pieces where cells are so fine that one would span two of them
+            let to = to_course(delta.at(tip(0.0), 0.0));
+            let pieces = if unit > cell_rad { 3 } else { 1 };
+            stem.pop();
+            for k in 1..=pieces {
+                let from = if k == 1 { from } else { stem[stem.len() - 1].stations[PIECES] };
+                stem.push(Reach::straight(from, (from.pos + (to - from.pos) * (1.0 / (pieces + 1 - k) as f32)).normalize()));
+            }
+            // Its water now meets the sea in front of the land it has built.
+            let out_at_sea = |last: Station, angle: f32| Reach::plume(last, to_course(delta.at(tip(angle) + PLUME.1 * unit, angle)), unit);
+            let end = stem.len() - 1;
+            stem[end].mix_with_the_sea();
+            let last = stem[end].stations[PIECES];
+            stem.push(out_at_sea(last, 0.0));
+            // More points of an arm are looked at across fine cells: some fall on the very line of the former shore.
+            let slack = if unit > cell_rad { 0.045 } else { 0.0 };
+            let dry = |p: Vec3| delta.holds(p, slack) || !shore.is_sea(p);
+            let share = 0.30 / delta.arms.len().max(2) as f32;
+            let mut arms: Vec<Reach> = Vec::new();
+            let mut branch = |from: Station, a: Vec3, via: Vec3, angle: f32, share: f32| {
+                let end = delta.at(tip(angle), angle);
+                // In more pieces across fine cells, as above
+                let half = if unit > cell_rad { 4 } else { 1 } * PIECES;
+                let line: Vec<Vec3> = (0..=2 * half).map(|k| bend_at(a, via, end, k as f32 / (2 * half) as f32).normalize()).collect();
+                // An arm that would cross a bay on its way never formed.
+                let limit = 0.94 * delta.edges(angle).1;
+                if !line.iter().filter(|p| (**p - delta.apex).length() < limit).all(|&p| dry(p)) {
+                    return None;
                 }
-                let (fork, _) = stem[..sea].iter().rev().chain(&upper).flat_map(|r| [0.75, 0.5, 0.25, 0.0].map(|t| r.crossing(t)))
-                    .find(|(s, _)| (s.pos - mouth.pos).length() > head)
-                    .unwrap_or_else(|| upper.last().unwrap_or(&stem[0]).crossing(0.0));
-                let shore = Shore::as_wide(&coast, mesh, i, unit);
-                let near = near_cells(mesh, i, (2.0 * unit / cell_rad).round() as usize);
-                let others: Vec<Vec3> = near.iter().filter_map(|c| mouths.get(c)).flatten().filter(|m| m.1 != i || (m.0 - to_map(mouth.pos)).length() > 1e-6).map(|m| m.0).collect();
-                let mut around: Vec<u32> = near.iter().flat_map(|&c| delta_of[c].iter().copied()).collect();
+                let first = Station { size: size * share.sqrt(), flow: mouth.flow * share.sqrt(), inland: 0.0, glacial: 0.0, plain: 0.0, braided: 0.0, sinuous: 0.5, flare: 0.0, ..from };
+                let mut stations = vec![first];
+                // It parts at the level of the river, or it would dig a hole there, and is down to the sea halfway.
+                let low_m = from.bed_m.min(1.0);
+                for (k, p) in (1..).zip(&line[1..]) {
+                    let a = stations[stations.len() - 1];
+                    let pos = to_course(*p);
+                    stations.push(Station { pos, phase: a.phase - turns((pos - a.pos).length(), a.flow.max(0.0015)), bed_m: (lerp(from.bed_m, low_m, (k as f32 / half as f32).min(1.0)) - 0.03 * (k * PIECES) as f32 / half as f32).max(0.5), ..a });
+                }
+                let mut arm: Vec<Reach> = (0..2 * half / PIECES).map(|k| Reach::along(&stations[k * PIECES..=(k + 1) * PIECES])).collect();
+                let last = arm.len() - 1;
+                arm[last].mix_with_the_sea();
+                let beyond = out_at_sea(arm[last].stations[PIECES], angle);
+                arms.extend(arm);
+                arms.push(beyond);
+                Some((stations[half], line[half]))
+            };
+            for &angle in delta.arms.iter().filter(|a| **a != 0.0) {
+                let r = tip(angle);
+                let Some((half, at)) = branch(fork, delta.apex, delta.at(0.45 * r, 0.35 * angle), angle, share) else { continue };
+                // The arms of the largest rivers part again.
+                let turn = angle + angle.signum() * 0.24;
+                let (old, new) = delta.edges(turn);
+                if size > 0.032 && new - old > 0.2 * advance * unit {
+                    branch(half, at, delta.at(0.78 * tip(turn), lerp(angle, turn, 0.55)), turn, 0.5 * share);
+                }
+            }
+            let mut under: Vec<usize> = Vec::new();
+            if unit > cell_rad {
+                // Every cell it reaches
+                let far = 1.25 * (0..=16).map(|k| delta.edges(-1.2 + 0.15 * k as f32).1).fold(0.0, f32::max) + 0.6 * cell_rad;
+                let first = mesh.nearest_cell_from(delta.apex, i);
+                under = near_cells(mesh, first, (1.2 * far / cell_rad) as usize + 1);
+                under.retain(|&c| (mesh.positions[c] - delta.apex).length() < far);
+            }
+            let edges = (0..=16).map(|k| -1.2 + 0.15 * k as f32).flat_map(|a| { let r = delta.edges(a).1; [delta.at(r, a), delta.at(0.5 * r, a)] });
+            let cells = edges.chain([delta.apex]).map(|p| mesh.nearest_cell_from(p, i)).chain(under).collect();
+            Some(Arc::new((delta, stem, arms, cells)))
+        };
+        // Nearly all are alone: they are first built as if all of them were, at once, and those that are not once again.
+        let former_mouth = |i: usize| former_end(i, delta_rings).map(|(past, k)| &past.mouths[k]);
+        let alone: Vec<Option<Arc<Mouth>>> = ends.par_iter().map(|end| if let Some(known) = former_mouth(end.0) { known.1.clone() } else { build(end, &[]) }).collect();
+        let mut made: Vec<(Vec<usize>, Option<Arc<Mouth>>)> = vec![Default::default(); ends.len()];
+        // Cell of the river of each delta, and whether the former network had the same
+        let mut owners: Vec<(usize, bool)> = Vec::new();
+        for &k in &largest {
+            let i = ends[k].0;
+            let known = former_mouth(i);
+            let mut kept = known.is_some();
+            let (mut beside, mut mouth) = (Vec::new(), alone[k].clone());
+            // A neighbor only ever leaves less room.
+            if mouth.is_some() || known.is_some_and(|k| !k.0.is_empty()) {
+                let mut around: Vec<u32> = nearby(i).iter().flat_map(|&c| delta_of[c].iter().copied()).collect();
                 around.sort_unstable();
                 around.dedup();
-                let built: Vec<&Delta> = around.iter().map(|&k| &deltas[k as usize]).collect();
-                let advance = lerp(DELTA_ADVANCE.0, DELTA_ADVANCE.1, grown);
-                let arms = 2 + (2.6 * grown + hash01(i as u32 ^ 0xA7)) as usize;
-                let far = (fork.pos - mouth.pos).length() > 0.05 * unit;
-                if let Some(delta) = far.then(|| Delta::build(&shore, to_map(fork.pos), to_map(mouth.pos), advance, arms, &others, &built)).flatten() {
-                    // Its arms end where the land does, as the maps draw it.
-                    let tip = |angle: f32| {
-                        let (from, to) = delta.edges(angle);
-                        let land = |r: f32| {
-                            let p = delta.at(r, angle);
-                            let ground = coast.ground_m(mesh, p, i);
-                            let built = delta.cover(p, |p| ragged_edge(&coast.meander, p, unit, COURSE_NYQUIST)).0;
-                            ground + (3.0 - ground).max(0.0) * built > 0.0
-                        };
-                        (0..=60).map(|k| lerp(1.1 * to, from, k as f32 / 60.0)).find(|&r| land(r)).unwrap_or(to)
-                    };
-                    for r in &mut stem[..sea] {
-                        r.stations.iter_mut().for_each(|s| { s.flare *= 0.25; s.salt = 0.0; });
-                    }
-                    let from = Station { flare: 0.25 * mouth.flare, salt: 0.0, ..mouth };
-                    // In several pieces where cells are so fine that one would span two of them
-                    let to = to_course(delta.at(tip(0.0), 0.0));
-                    let pieces = if unit > cell_rad { 3 } else { 1 };
-                    stem.pop();
-                    for k in 1..=pieces {
-                        let from = if k == 1 { from } else { stem[stem.len() - 1].stations[PIECES] };
-                        stem.push(Reach::straight(from, (from.pos + (to - from.pos) * (1.0 / (pieces + 1 - k) as f32)).normalize()));
-                    }
-                    // Its water now meets the sea in front of the land it has built.
-                    let out_at_sea = |last: Station, angle: f32| Reach::plume(last, to_course(delta.at(tip(angle) + PLUME.1 * unit, angle)), unit);
-                    let end = stem.len() - 1;
-                    stem[end].mix_with_the_sea();
-                    let last = stem[end].stations[PIECES];
-                    stem.push(out_at_sea(last, 0.0));
-                    // More points of an arm are looked at across fine cells: some fall on the very line of the former shore.
-                    let slack = if unit > cell_rad { 0.045 } else { 0.0 };
-                    let dry = |p: Vec3| delta.holds(p, slack) || !shore.is_sea(p);
-                    let share = 0.30 / delta.arms.len().max(2) as f32;
-                    let mut branch = |from: Station, a: Vec3, via: Vec3, angle: f32, share: f32| {
-                        let end = delta.at(tip(angle), angle);
-                        // In more pieces across fine cells, as above
-                        let half = if unit > cell_rad { 4 } else { 1 } * PIECES;
-                        let line: Vec<Vec3> = (0..=2 * half).map(|k| bend_at(a, via, end, k as f32 / (2 * half) as f32).normalize()).collect();
-                        // An arm that would cross a bay on its way never formed.
-                        let limit = 0.94 * delta.edges(angle).1;
-                        if !line.iter().filter(|p| (**p - delta.apex).length() < limit).all(|&p| dry(p)) {
-                            return None;
-                        }
-                        let first = Station { size: size * share.sqrt(), flow: mouth.flow * share.sqrt(), inland: 0.0, glacial: 0.0, plain: 0.0, braided: 0.0, sinuous: 0.5, flare: 0.0, ..from };
-                        let mut stations = vec![first];
-                        // It parts at the level of the river, or it would dig a hole there, and is down to the sea halfway.
-                        let low_m = from.bed_m.min(1.0);
-                        for (k, p) in (1..).zip(&line[1..]) {
-                            let a = stations[stations.len() - 1];
-                            let pos = to_course(*p);
-                            stations.push(Station { pos, phase: a.phase - turns((pos - a.pos).length(), a.flow.max(0.0015)), bed_m: (lerp(from.bed_m, low_m, (k as f32 / half as f32).min(1.0)) - 0.03 * (k * PIECES) as f32 / half as f32).max(0.5), ..a });
-                        }
-                        let mut arm: Vec<Reach> = (0..2 * half / PIECES).map(|k| Reach::along(&stations[k * PIECES..=(k + 1) * PIECES])).collect();
-                        let last = arm.len() - 1;
-                        arm[last].mix_with_the_sea();
-                        arm.iter().for_each(|r| place(r, i));
-                        place(&out_at_sea(arm[last].stations[PIECES], angle), i);
-                        Some((stations[half], line[half]))
-                    };
-                    for &angle in delta.arms.iter().filter(|a| **a != 0.0) {
-                        let r = tip(angle);
-                        let Some((half, at)) = branch(fork, delta.apex, delta.at(0.45 * r, 0.35 * angle), angle, share) else { continue };
-                        // The arms of the largest rivers part again.
-                        let turn = angle + angle.signum() * 0.24;
-                        let (old, new) = delta.edges(turn);
-                        if size > 0.032 && new - old > 0.2 * advance * unit {
-                            branch(half, at, delta.at(0.78 * tip(turn), lerp(angle, turn, 0.55)), turn, 0.5 * share);
-                        }
-                    }
-                    ends_in_delta[i] = true;
-                    let mut under: Vec<usize> = Vec::new();
-                    if unit > cell_rad {
-                        // Every cell it reaches
-                        let far = 1.25 * (0..=16).map(|k| delta.edges(-1.2 + 0.15 * k as f32).1).fold(0.0, f32::max) + 0.6 * cell_rad;
-                        let first = mesh.nearest_cell_from(delta.apex, i);
-                        under = near_cells(mesh, first, (1.2 * far / cell_rad) as usize + 1);
-                        under.retain(|&c| (mesh.positions[c] - delta.apex).length() < far);
-                    }
-                    let edges = (0..=16).map(|k| -1.2 + 0.15 * k as f32).flat_map(|a| { let r = delta.edges(a).1; [delta.at(r, a), delta.at(0.5 * r, a)] });
-                    for cell in edges.chain([delta.apex]).map(|p| mesh.nearest_cell_from(p, i)).chain(under) {
-                        if !delta_of[cell].contains(&(deltas.len() as u32)) {
-                            delta_of[cell].push(deltas.len() as u32);
-                        }
-                    }
-                    deltas.push(delta);
+                beside = around.iter().map(|&k| owners[k as usize].0).collect();
+                kept = known.is_some_and(|k| k.0 == beside) && around.iter().all(|&k| owners[k as usize].1);
+                if !kept && !(around.is_empty() && known.is_none()) {
+                    mouth = build(&ends[k], &around.iter().map(|&k| &deltas[k as usize]).collect::<Vec<_>>());
                 }
             }
-            for (k, way) in laid.iter().enumerate() {
-                way.iter().for_each(|r| place(r, i));
-                if k == 0 {
-                    let inland = way.iter().filter(|r| r.stations[0].inland > 0.0);
-                    last_courses.insert(i as u32, inland.enumerate().flat_map(|(k, r)| r.stations[(k > 0) as usize..].iter().map(|s| s.pos).collect::<Vec<_>>()).collect());
+            made[k] = (beside, mouth.clone());
+            if let Some((delta, _, _, cells)) = mouth.as_deref() {
+                ends_in_delta[i] = true;
+                for &cell in cells {
+                    if !delta_of[cell].contains(&(deltas.len() as u32)) {
+                        delta_of[cell].push(deltas.len() as u32);
+                    }
                 }
+                deltas.push(delta.clone());
+                owners.push((i, kept));
             }
         }
-
-        // Rivers of each cell, on all threads
-        let lay = |i: usize, reaches: &mut Vec<Reach>, pools: &mut usize| {
+        let last_courses = ends.par_iter().zip(&made).filter_map(|((i, laid), made)| {
+            let inland = made.1.as_deref().map_or(laid.first(), |m| Some(&m.1))?.iter().filter(|r| r.stations[0].inland > 0.0);
+            Some((*i as u32, inland.enumerate().flat_map(|(k, r)| &r.stations[(k > 0) as usize..]).map(|s| s.pos).collect()))
+        }).collect();
+        // Reaches that end rivers, each with the cell it lies in.
+        let mut placed: Vec<(usize, &Reach)> = largest.par_iter().flat_map_iter(|&k| {
+            let ((i, laid), mouth) = (&ends[k], made[k].1.as_deref());
+            let ways = laid.iter().enumerate().map(move |(j, way)| mouth.filter(|_| j == 0).map_or(way, |m| &m.1));
+            let reaches = mouth.into_iter().flat_map(|m| &m.2).chain(ways.flatten());
+            reaches.map(|r| (mesh.nearest_cell_from(r.bounds.mid.normalize(), *i), r))
+        }).collect();
+        placed.sort_by_key(|p| p.0);
+        // Rivers of each cell, on all threads. First what goes through it: where its river leaves it, the cells whose rivers
+        // flow into it, and the reach of the largest one.
+        let through = |i: usize| -> Option<(Station, Vec<usize>, Option<Reach>)> {
+            let r = drainage.receiver[i] as usize;
+            let size = discharge[i].sqrt();
+            if ends_here(i) || h[i] <= 0.0 || r == i || size <= SIZE_DRY {
+                return None;
+            }
+            let to_sea = h[r] <= 0.0;
+            let (end_glacial, end_plain) = blend(i, r);
+            let (end_sinuous, end_braided) = shape(i, r);
+            let end = Station {
+                pos: middle(i, r),
+                size,
+                bed_m: if to_sea { -FJORD_SILL_M } else { outlet_m[i] },
+                inland: if to_sea { 0.0 } else { 1.0 },
+                glacial: end_glacial,
+                plain: end_plain,
+                order: order_of(i),
+                phase: phase_between(i, r),
+                sinuous: end_sinuous,
+                braided: end_braided,
+                flare: 0.0,
+                wet: wet[i], flow: perennial[i].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
+            };
+            let inflow = inflow_of(i);
+            let stem = inflow.first().map(|&main| Reach::curve(entry(main, i), node[i], end).through(halfway[i]));
+            Some((end, inflow, stem))
+        };
+        // Then all of them: `river` is what `through` gives, whose reach has come down to the ground. Those that must still do
+        // are `loose`.
+        let lay = |i: usize, river: Option<(Station, Vec<usize>, Option<Reach>)>, reaches: &mut Vec<Reach>, loose: &mut Vec<(usize, usize)>, pools: &mut usize| {
             if ends_here(i) {
                 return;
             }
@@ -1234,7 +1370,7 @@ impl RiverNetwork {
             }
             let r = drainage.receiver[i] as usize;
             let size = discharge[i].sqrt();
-            if r == i || size <= SIZE_DRY {
+            let Some((end, inflow, stem)) = river else {
                 // Rivers end in the lake of a closed basin, or in one that evaporates their water.
                 for &d in &donors[i] {
                     let d = d as usize;
@@ -1259,36 +1395,14 @@ impl RiverNetwork {
                     reaches.push(Reach::curve(first, (start + node[i]) * 0.5, end));
                 }
                 return;
-            }
-            let to_sea = h[r] <= 0.0;
-            let (_, _, order) = traits(i);
-            let (end_glacial, end_plain) = blend(i, r);
-            let (end_sinuous, end_braided) = shape(i, r);
-            let end = Station {
-                pos: middle(i, r),
-                size,
-                bed_m: if to_sea { -FJORD_SILL_M } else { outlet_m[i] },
-                inland: if to_sea { 0.0 } else { 1.0 },
-                glacial: end_glacial,
-                plain: end_plain,
-                order,
-                phase: phase_between(i, r),
-                sinuous: end_sinuous,
-                braided: end_braided,
-                flare: 0.0,
-                wet: wet[i], flow: perennial[i].sqrt(), pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
             };
+            let to_sea = h[r] <= 0.0;
             if donors[i].is_empty() {
                 let source = source(i);
                 reaches.push(Reach::curve(source, (source.pos + end.pos) * 0.5, end));
             }
             // The largest river goes through; the others flow into it one after the other.
-            let inflow = inflow_of(i);
-            let Some((&main, others)) = inflow.split_first() else { return };
-            let mut stem = Reach::curve(entry(main, i), node[i], end).through(halfway[i]);
-            if !still(i) {
-                stem = stem.settle(|p| drawn_m(p, i));
-            }
+            let (Some((&main, others)), Some(mut stem)) = (inflow.split_first(), stem) else { return };
             // Where rain & snow pile up against mountains, glaciers dug the valleys deeper than their
             // way out & left a moraine across: long narrow lakes, as along the southern Andes.
             let suitable = traces.glacial[i] > 0.25
@@ -1374,44 +1488,100 @@ impl RiverNetwork {
                     };
                 }
                 let reach = Reach::along(&stations);
-                reaches.push(if still(i) { reach } else { reach.settle(|p| drawn_m(p, i)) });
+                if !still(i) {
+                    loose.push((reaches.len(), i));
+                }
+                reaches.push(reach);
             }
             reaches.push(stem);
         };
-        const RUN: usize = 4096;
-        let parts: Vec<(Vec<Reach>, Vec<(u8, u32)>, usize)> = (0..n.div_ceil(RUN))
-            .into_par_iter()
-            .map(|run| {
-                let (mut laid, mut counts, mut pools) = (Vec::new(), Vec::with_capacity(RUN), 0);
-                for i in run * RUN..n.min((run + 1) * RUN) {
+        // How many `lay` gives follows from the rivers that come in: all go straight to their place, on all threads, since
+        // those of the finest mesh take 3 GB.
+        let own: Vec<u8> = (0..n).into_par_iter().map(|i| {
+            if ends_here(i) {
+                0
+            } else if h[i] <= 0.0 {
+                donors[i].iter().filter(|&&d| sea_reach[d as usize] > 0).count() as u8
+            } else if drainage.receiver[i] as usize == i || discharge[i].sqrt() <= SIZE_DRY {
+                donors[i].len() as u8
+            } else {
+                donors[i].len().max(1) as u8
+            }
+        }).collect();
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        let mut sent = placed.iter().peekable();
+        for (i, &own) in own.iter().enumerate() {
+            let sent = std::iter::from_fn(|| sent.next_if(|p| p.0 == i)).count();
+            offsets.push(offsets[i] + u32::from(own) + sent as u32);
+        }
+        let count = offsets[n] as usize;
+        let (mut reaches, mut bounds, mut lines) = (Vec::with_capacity(count), Vec::with_capacity(count), Vec::with_capacity(count));
+        const RUN: usize = 32 * BLOCK;
+        let mut rooms = Vec::with_capacity(n.div_ceil(RUN));
+        let mut left = (&mut reaches.spare_capacity_mut()[..count], &mut bounds.spare_capacity_mut()[..count], &mut lines.spare_capacity_mut()[..count]);
+        for cells in (0..n).step_by(RUN).map(|first| first..n.min(first + RUN)) {
+            let size = (offsets[cells.end] - offsets[cells.start]) as usize;
+            let (a, b, c) = (left.0.split_at_mut(size), left.1.split_at_mut(size), left.2.split_at_mut(size));
+            left = (a.1, b.1, c.1);
+            rooms.push((cells, a.0, b.0, c.0));
+        }
+        // Large buffers are given back to the system at once, and cost more to ask for again than to fill.
+        let pools = rooms.into_par_iter().map_init(|| (Vec::new(), Vec::new()), |(laid, rivers): &mut (Vec<Reach>, Vec<_>), (run, reaches, bounds, lines)| {
+            let (mut pools, mut at) = (0, 0);
+            let mut placed = placed[placed.partition_point(|p| p.0 < run.start)..].iter().peekable();
+            for block in run.clone().step_by(BLOCK) {
+                let cells = block..run.end.min(block + BLOCK);
+                rivers.extend(cells.clone().map(|i| if same(i, LAY_RINGS).is_some() { None } else { through(i) }));
+                let mut stems: Vec<(&mut Reach, usize)> = cells.clone().zip(rivers.iter_mut()).filter(|(i, _)| !still(*i))
+                    .filter_map(|(i, river)| Some((river.as_mut()?.2.as_mut()?, i))).collect();
+                let ground_m = drawn_m(&stems.iter().flat_map(|(stem, i)| stem.above_its_end(*i)).collect::<Vec<_>>());
+                stems.iter_mut().zip(ground_m.chunks(PIECES - 1)).for_each(|((stem, _), m)| stem.settle(m));
+                let mut loose = Vec::new();
+                for (i, river) in cells.zip(rivers.drain(..)) {
                     let first = laid.len();
-                    lay(i, &mut laid, &mut pools);
-                    let own = laid.len() - first;
-                    laid.extend_from_slice(&placed[i]);
-                    counts.push((own as u8, (laid.len() - first) as u32));
+                    match same(i, LAY_RINGS) {
+                        Some((rivers, _)) => {
+                            laid.extend_from_slice(rivers.own(i));
+                            pools += laid[first..].iter().any(|r| r.stations.iter().any(|s| s.pool > 0.0)) as usize;
+                        }
+                        None => lay(i, river, laid, &mut loose, &mut pools),
+                    }
+                    assert_eq!(laid.len() - first, usize::from(own[i]), "reaches of cell {i}");
+                    while let Some(&(_, reach)) = placed.next_if(|p| p.0 == i) {
+                        laid.push(reach.clone());
+                    }
                 }
-                (laid, counts, pools)
-            })
-            .collect();
-        let pools = parts.iter().map(|p| p.2).sum();
-        let (mut offsets, mut own_count) = (vec![0u32], Vec::with_capacity(n));
-        for &(own, all) in parts.iter().flat_map(|p| &p.1) {
-            own_count.push(own);
-            offsets.push(offsets[offsets.len() - 1] + all);
+                let ground_m = drawn_m(&loose.iter().flat_map(|&(at, i)| laid[at].above_its_end(i)).collect::<Vec<_>>());
+                loose.iter().zip(ground_m.chunks(PIECES - 1)).for_each(|(&(at, _), m)| laid[at].settle(m));
+                for mut reach in laid.drain(..) {
+                    if !coast.hand.is_empty() {
+                        reach.stations.iter_mut().filter(|s| coast.hand.nears(s.pos.normalize())).for_each(|s| s.lift_m = coast.touch(to_map(s.pos)).lift_m);
+                    }
+                    bounds[at] = MaybeUninit::new(reach.bounds);
+                    lines[at] = MaybeUninit::new(Segments::new(&reach.stations.map(|s| s.pos), 1e-20));
+                    reaches[at] = MaybeUninit::new(reach);
+                    at += 1;
+                }
+            }
+            assert_eq!(at, reaches.len());
+            pools
+        }).sum();
+        // SAFETY: each run of cells has filled the whole of its room.
+        unsafe {
+            reaches.set_len(count);
+            bounds.set_len(count);
+            lines.set_len(count);
         }
-        let mut reaches: Vec<Reach> = parts.into_par_iter().flat_map_iter(|p| p.0).collect();
-        if !coast.hand.is_empty() {
-            let touched = |s: &Station| coast.hand.nears(s.pos.normalize());
-            reaches.par_iter_mut().flat_map_iter(|r| &mut r.stations).filter(|s| touched(s)).for_each(|s| s.lift_m = coast.touch(to_map(s.pos)).lift_m);
-        }
-        let (far_offsets, far) = if fine_orders(cell_rad) > 0.0 { main_rivers(mesh, &offsets, &reaches) } else { (Vec::new(), Vec::new()) };
-        Self {
-            receiver: drainage.receiver.clone(),
+        let (far_offsets, far) = if fine_orders(cell_rad) > 0.0 { main_rivers(mesh, &offsets, &bounds) } else { (Vec::new(), Vec::new()) };
+        let workings = Workings { ground_of, river_of, ground, ends, mouths: made };
+        let rivers = Self {
+            receiver: drainage.receiver.par_iter().copied().collect(),
             discharge,
             strahler,
             basin,
             plain,
-            fjord: sea_reach.iter().map(|&k| k > 0).collect(),
+            fjord: sea_reach.par_iter().map(|&k| k > 0).collect(),
             pools,
             deltas,
             delta_of,
@@ -1419,14 +1589,15 @@ impl RiverNetwork {
             last_courses,
             coast,
             offsets,
-            own: own_count,
-            bounds: reaches.par_iter().map(|r| r.bounds).collect(),
-            lines: reaches.par_iter().map(|r| Segments::new(&r.stations.map(|s| s.pos), 1e-20)).collect(),
+            own,
+            bounds,
+            lines,
             reaches,
             far_offsets,
             far,
-            wetness: (0..n).map(|i| wetness(local[i], yields[i])).collect(),
+            wetness: (0..n).into_par_iter().map(|i| wetness(local[i], yields[i])).collect(),
             landlocked: (0..n)
+                .into_par_iter()
                 .map(|i| (h[i] > 0.0 && mesh.neighbors_of(i).iter().all(|&nb| h[nb as usize] > 0.0)) as u8 as f32)
                 .collect(),
             cell_rad,
@@ -1434,19 +1605,24 @@ impl RiverNetwork {
             local,
             yields,
             soaked,
-            thawed: climate.temperature_c.iter().map(|&t| smoothstep(-9.0, -4.0, t)).collect(),
+            thawed: climate.temperature_c.par_iter().map(|&t| smoothstep(-9.0, -4.0, t)).collect(),
             plains: (0..n)
+                .into_par_iter()
                 .map(|i| {
                     let drops = mesh.neighbors_of(i).iter().map(|&nb| (h[nb as usize].max(0.0) - h[i].max(0.0)).abs());
                     (1.0 - smoothstep(0.04, 0.25, rugged[i])) * (1.0 - smoothstep(200.0, 450.0, drops.fold(0.0, f32::max)))
                 })
                 .collect(),
             perennial,
-            ground_m: h.clone(),
-            rugged: rugged.to_vec(),
-            trees: Trees(vec![OnceLock::new(); n]),
-        }
+            ground_m: h.par_iter().copied().collect(),
+            rugged: rugged.par_iter().copied().collect(),
+            trees: Trees(zeros(n)),
+        };
+        // Hundreds of MB to give back: what follows need not wait for that.
+        rayon::spawn(move || drop((node, donors, outlet_m, halfway, phase, sinuous, braided, humid, wet)));
+        (rivers, workings)
     }
+
 
     /// True on the last land cell of a river that ends in a delta.
     pub fn has_delta(&self, cell: usize) -> bool {
@@ -1487,6 +1663,38 @@ impl RiverNetwork {
     pub fn bytes(&self) -> usize {
         const REACH: usize = size_of::<Reach>() + size_of::<Bounds>() + size_of::<Segments<8>>();
         (64 << 20) + self.reaches.len() * REACH + self.receiver.len() * 200
+    }
+    /// Bytes of its three largest arrays, which hold no pointers, and how to copy the rest once they are elsewhere, at
+    /// the addresses given: on the card. Such a copy must neither be read nor dropped here.
+    pub fn apart(&self) -> ([&[u8]; 3], impl FnOnce([u64; 3]) -> Self + '_) {
+        const fn plain<T: Copy>() -> usize {
+            size_of::<T>()
+        }
+        const { assert!(size_of::<Reach>() == (PIECES + 1) * plain::<Station>() + plain::<Bounds>()) };
+        const { assert!(size_of::<Segments<8>>() == 8 * (3 * plain::<f64>() + 4 * plain::<f32>() + plain::<Vec3>())) };
+        fn bytes<T>(v: &[T]) -> &[u8] {
+            // SAFETY: numbers without padding, as checked above.
+            unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+        }
+        fn there<T>(at: u64, v: &[T]) -> Vec<T> {
+            // SAFETY: never read nor dropped here.
+            unsafe { Vec::from_raw_parts(at as *mut T, v.len(), v.len()) }
+        }
+        ([bytes(&self.reaches), bytes(&self.bounds), bytes(&self.lines)], move |at| {
+            // SAFETY: never dropped: what it shares with `self` is only cloned.
+            let mut rest = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(self) });
+            // SAFETY: the former arrays still belong to `self`.
+            unsafe {
+                std::ptr::write(&mut rest.reaches, Vec::new());
+                std::ptr::write(&mut rest.bounds, Vec::new());
+                std::ptr::write(&mut rest.lines, Vec::new());
+            }
+            let mut copy = Self::clone(&rest);
+            copy.reaches = there(at[0], &self.reaches);
+            copy.bounds = there(at[1], &self.bounds);
+            copy.lines = there(at[2], &self.lines);
+            copy
+        })
     }
     /// Slots of the trees of some cells, already grown.
     pub fn slots(&self, cells: &[usize]) -> Slots {
@@ -2221,14 +2429,14 @@ impl RiverNetwork {
 
 /// Lists the rivers that matter around each cell of a fine mesh when pixels are wider than cells: the further, the
 /// larger they are.
-fn main_rivers(mesh: &SphereMesh, offsets: &[u32], reaches: &[Reach]) -> (Vec<u32>, Vec<u32>) {
+fn main_rivers(mesh: &SphereMesh, offsets: &[u32], bounds: &[Bounds]) -> (Vec<u32>, Vec<u32>) {
     let mut pairs: Vec<(u32, u32)> = (0..mesh.cell_count())
         .into_par_iter()
         .flat_map_iter(|i| {
             let mut out = Vec::new();
             let mut around = Vec::new();
             for k in offsets[i]..offsets[i + 1] {
-                let order = reaches[k as usize].bounds.order - CELL_ORDER + fine_orders(mesh.avg_edge_rad);
+                let order = bounds[k as usize].order - CELL_ORDER + fine_orders(mesh.avg_edge_rad);
                 let rings = match order as u32 { 0..=2 => continue, 3 => 2, 4 => 3, 5 => 4, 6 => 5, _ => 7 };
                 if around.len() <= rings {
                     around.resize(rings + 1, Vec::new());
@@ -2263,13 +2471,7 @@ fn bend(cell_rad: f32, meander: &Noise3D, dir: Vec3, exact: Option<[f64; 3]>, ny
 /// The same with `other`, one more band of the
 /// same noise (see `Noise3D::fbm_bands`), whose value comes second at hardly any cost.
 fn bend_and(cell_rad: f32, meander: &Noise3D, dir: Vec3, exact: Option<[f64; 3]>, nyquist: f32, other: (Vec3, u32, f32, f32, f32)) -> (Vec3, f32) {
-    let max_bend = 0.17 * cell_rad;
-    // Bends of the valley: look the river up at a slightly displaced point. Each octave bends
-    // less than the previous one, otherwise the course would fold over itself and pinch off.
-    let freq = 1.1 / cell_rad;
-    // Finer & gentler bends, down to ~30 m, only shape brooks & rills.
-    let fine = freq * 2.13f32.powi(7);
-    const APART: [Vec3; 3] = [Vec3::new(2.3, 9.4, 5.1), Vec3::new(8.7, 3.2, 1.6), Vec3::new(4.9, 6.8, 10.2)];
+    let (freq, fine) = bend_freqs(cell_rad);
     let (bends, value) = if let Some(at) = exact {
         // The same sum, octave by octave in double precision.
         let bend = |o: Vec3| {
@@ -2295,29 +2497,108 @@ fn bend_and(cell_rad: f32, meander: &Noise3D, dir: Vec3, exact: Option<[f64; 3]>
             ([x + 0.0030 * a, y + 0.0030 * b, z + 0.0030 * c], value)
         }
     };
-    let mut offset = Vec3::new(bends[0], bends[1], bends[2]) * (0.26 * cell_rad);
+    (shift(cell_rad, dir, bends), value)
+}
+
+/// Where the noise of the bends is looked up for each axis
+const APART: [Vec3; 3] = [Vec3::new(2.3, 9.4, 5.1), Vec3::new(8.7, 3.2, 1.6), Vec3::new(4.9, 6.8, 10.2)];
+
+/// Frequencies of the first bends of the valley, and of the finest ones.
+fn bend_freqs(cell_rad: f32) -> (f32, f32) {
+    // Bends of the valley: look the river up at a slightly displaced point. Each octave bends
+    // less than the previous one, otherwise the course would fold over itself and pinch off.
+    let freq = 1.1 / cell_rad;
+    // Finer & gentler bends, down to ~30 m, only shape brooks & rills.
+    (freq, freq * 2.13f32.powi(7))
+}
+
+/// How far the noise moves courses, and at most (cells)
+const BEND: f32 = 0.26;
+const MAX_BEND: f32 = 0.17;
+
+/// Shift at `dir` that these values of the noise make.
+fn shift(cell_rad: f32, dir: Vec3, bends: [f32; 3]) -> Vec3 {
+    let max_bend = MAX_BEND * cell_rad;
+    let mut offset = Vec3::new(bends[0], bends[1], bends[2]) * (BEND * cell_rad);
     // Stay on the sphere: a vertical shift would count as distance and pinch rivers off.
     offset = offset - dir * offset.dot(dir);
     let len = offset.length();
     if len > max_bend {
         offset = offset * (max_bend / len);
     }
-    (offset, value)
+    offset
 }
 
 /// Where the point `pos` of a course is drawn on the map.
 fn drawn_at(cell_rad: f32, meander: &Noise3D, pos: Vec3, nyquist: f32) -> Vec3 {
     let mut at = pos;
-    for _ in 0..12 {
+    for _ in 0..TURNS {
         let step = (pos - bend(cell_rad, meander, at, None, nyquist) - at) * 0.8;
         at = (at + step).normalize();
-        // ~1 m
-        if step.length_sq() < 2.5e-14 {
+        if step.length_sq() < CLOSE {
             break;
         }
     }
     at
 }
+
+/// Most steps of `drawn_at`, and the square of the last one (~1 m).
+const TURNS: usize = 12;
+const CLOSE: f32 = 2.5e-14;
+
+/// `drawn_at` for many points, eight at a time: each lane takes the next one as soon as it is done with its own.
+fn drawn_all(cell_rad: f32, meander: &Noise3D, points: &mut [Vec3], nyquist: f32) {
+    let (freq, fine) = bend_freqs(cell_rad);
+    if nyquist > fine {
+        return points.iter_mut().for_each(|p| *p = drawn_at(cell_rad, meander, *p, nyquist));
+    }
+    let dot = |a: [Lanes; 3], b: [Lanes; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut bends = meander.trio(APART, 7, freq, 2.13, 0.48, nyquist);
+    let most = Lanes::of(MAX_BEND * cell_rad);
+    // Lanes without any point turn on the spot.
+    let (mut from, mut at) = ([Lanes::of(1.0); 3], [Lanes::of(1.0); 3]);
+    let (mut own, mut turns, mut next, mut left) = ([usize::MAX; LANES], [0; LANES], 0, points.len());
+    while left > 0 {
+        for k in 0..LANES {
+            if own[k] == usize::MAX && next < points.len() {
+                let p = points[next];
+                for (d, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    (from[d].0[k], at[d].0[k]) = (c, c);
+                }
+                (own[k], turns[k], next) = (next, 0, next + 1);
+            }
+        }
+        // As in `shift`
+        let offset = bends(&at.map(|c| c.0)).map(|n| Lanes(n) * Lanes::of(BEND * cell_rad));
+        let up = dot(offset, at);
+        let offset: [Lanes; 3] = std::array::from_fn(|d| offset[d] - at[d] * up);
+        let len = dot(offset, offset).sqrt();
+        let offset = offset.map(|c| most.below(len, c * (most / len), c));
+        // As in `drawn_at`
+        let step: [Lanes; 3] = std::array::from_fn(|d| (from[d] - offset[d] - at[d]) * Lanes::of(0.8));
+        let to: [Lanes; 3] = std::array::from_fn(|d| at[d] + step[d]);
+        let inv = Lanes::of(1.0) / dot(to, to).sqrt();
+        at = to.map(|c| c * inv);
+        let moved = dot(step, step);
+        for k in 0..LANES {
+            turns[k] += 1;
+            if own[k] != usize::MAX && (moved.0[k] < CLOSE || turns[k] == TURNS) {
+                points[own[k]] = Vec3::new(at[0].0[k], at[1].0[k], at[2].0[k]);
+                (own[k], left) = (usize::MAX, left - 1);
+            }
+        }
+    }
+}
+
+/// How many rings of cells around it decide on the ground at the river of a cell, on its course, and on its way through
+/// the last cell before the sea: more than what `Shore` looks at. For a delta & the mouths beside it, rings of ~60 km.
+const GROUND_RINGS: u8 = 4;
+const LAY_RINGS: u8 = 5;
+const END_RINGS: u8 = 10;
+const DELTA_RINGS: u8 = 16;
+
+/// Cells whose points are drawn together
+const BLOCK: usize = 128;
 
 /// Finest bends of rivers (cycles per radian) that matter to find the shore, for them & for brooks.
 const COURSE_NYQUIST: f32 = 10_000.0;
@@ -2425,14 +2706,17 @@ pub fn end_at_the_shore(mesh: &SphereMesh, h: &[f32], coast: &Coast, traces: &Er
     let mut ended = 0;
     // Ending a river makes another one the largest further down.
     for _ in 0..4 {
-        let receiver = &water.drainage.receiver;
-        let mut main: Vec<Option<usize>> = vec![None; h.len()];
-        for &c in &water.drainage.order {
-            let (i, r) = (c as usize, receiver[c as usize] as usize);
-            if r != i && water.discharge[i].sqrt() > SIZE_DRY && main[r].is_none_or(|m| water.discharge[m] < water.discharge[i]) {
-                main[r] = Some(i);
+        let (receiver, flow) = (&water.drainage.receiver, &water.discharge);
+        let main = |i: usize| {
+            let donors = || mesh.neighbors_of(i).iter().map(|&nb| nb as usize).filter(|&d| receiver[d] as usize == i && flow[d].sqrt() > SIZE_DRY);
+            let most = donors().map(|d| flow[d]).fold(0.0, f32::max);
+            let mut largest = donors().filter(|&d| flow[d] == most);
+            // The first in order, in the rare cases where several are as large.
+            match (largest.next(), largest.next()) {
+                (Some(_), Some(_)) => water.drainage.order.iter().map(|&c| c as usize).find(|&c| receiver[c] as usize == i && flow[c] == most),
+                (one, _) => one,
             }
-        }
+        };
         let node = |i: usize| node_of(mesh, i, receiver[i] as usize == i);
         let met: Vec<(usize, usize)> = water.drainage.order
             .par_iter()
@@ -2445,7 +2729,7 @@ pub fn end_at_the_shore(mesh: &SphereMesh, h: &[f32], coast: &Coast, traces: &Er
                     return None;
                 }
                 let (at, to) = (node(i), (node(i) + node(r)) * 0.5);
-                let from = main[i].map_or(at, |d| (node(d) + at) * 0.5);
+                let from = main(i).map_or(at, |d| (node(d) + at) * 0.5);
                 let course = (0..=12).map(|k| drawn_at(cell_rad, &coast.meander, bend_at(from, at, to, k as f32 / 12.0).normalize(), COURSE_NYQUIST));
                 let wet: Vec<Vec3> = course.filter(|&p| coast.ground_m(mesh, p, i) <= 0.0).collect();
                 if wet.is_empty() {
@@ -2506,13 +2790,30 @@ impl Joining {
         (a * (u * u * u) + b * (3.0 * u * u * t) + c * (3.0 * u * t * t) + d * (t * t * t)).normalize()
     }
 
+    /// `at` the first 12ths of `part` of the way, several at a time.
+    fn along(&self, part: f32) -> [Vec3; 13] {
+        let blocks: [[Lanes; 3]; 2] = std::array::from_fn(|block| {
+            let t = Lanes(std::array::from_fn(|k| part * (block * LANES + k) as f32 / 12.0));
+            let (u, three) = (Lanes::of(1.0) - t, Lanes::of(3.0));
+            let shares = [u * u * u, three * u * u * t, three * u * t * t, t * t * t];
+            let axis = |of: fn(Vec3) -> f32| {
+                let [a, b, c, d] = std::array::from_fn(|k| Lanes::of(of(self.0[k])) * shares[k]);
+                a + b + c + d
+            };
+            let p = [axis(|p| p.x), axis(|p| p.y), axis(|p| p.z)];
+            let inv = Lanes::of(1.0) / (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            p.map(|c| c * inv)
+        });
+        std::array::from_fn(|k| { let [x, y, z] = blocks[k / LANES].map(|c| c.0[k % LANES]); Vec3::new(x, y, z) })
+    }
+
     fn length(&self) -> f32 {
-        (0..12).map(|k| (self.at((k + 1) as f32 / 12.0) - self.at(k as f32 / 12.0)).length()).sum()
+        self.along(1.0).windows(2).map(|w| (w[1] - w[0]).length()).sum()
     }
 
     /// How many times it crosses a line before its end.
     fn crosses(&self, line: &[Vec3]) -> usize {
-        cuts(&std::array::from_fn::<Vec3, 13, _>(|k| self.at(0.98 * k as f32 / 12.0)), line)
+        cuts(&self.along(0.98), line)
     }
 }
 
@@ -2520,12 +2821,22 @@ impl Joining {
 fn cuts(a: &[Vec3], b: &[Vec3]) -> usize {
     let mid = a[0];
     let (east, north) = mid.normalize().tangent_basis();
-    let flat = |line: &[Vec3]| -> Vec<(f32, f32)> { line.iter().map(|&p| ((p - mid).dot(east), (p - mid).dot(north))).collect() };
+    let flat = |p: Vec3| ((p - mid).dot(east), (p - mid).dot(north));
     let turn = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-    let (a, b) = (flat(a), flat(b));
-    a.windows(2)
-        .map(|v| b.windows(2).filter(|w| turn(v[0], v[1], w[0]) * turn(v[0], v[1], w[1]) < 0.0 && turn(w[0], w[1], v[0]) * turn(w[0], w[1], v[1]) < 0.0).count())
-        .sum()
+    let mut count = 0;
+    // As many pieces of `b` at a time as fit in the lanes, whose last point starts the next ones
+    for first in (0..b.len().saturating_sub(1)).step_by(LANES - 1) {
+        let w: [(f32, f32); LANES] = std::array::from_fn(|k| flat(b[(first + k).min(b.len() - 1)]));
+        let (x, y) = (Lanes(w.map(|w| w.0)), Lanes(w.map(|w| w.1)));
+        let mut v = flat(mid);
+        for &next in &a[1..] {
+            let (from, to) = (v, flat(next));
+            let sides = Lanes::of(to.0 - from.0) * (y - Lanes::of(from.1)) - Lanes::of(to.1 - from.1) * (x - Lanes::of(from.0));
+            count += (0..LANES - 1).filter(|&k| sides.0[k] * sides.0[k + 1] < 0.0 && turn(w[k], w[k + 1], from) * turn(w[k], w[k + 1], to) < 0.0).count();
+            v = to;
+        }
+    }
+    count
 }
 
 /// Length of the last stretch of a river before its confluence, where it stops wandering: past the bends of both.
@@ -2533,70 +2844,176 @@ pub(crate) fn calm_rad(trunk_flow: f32, own_flow: f32) -> f32 {
     2.0 * HALF_WIDTH * (CALM_WIDTHS.0 * trunk_flow + CALM_WIDTHS.1 * own_flow)
 }
 
+/// Places where a river may meet another one: the first of them, & how far apart they are along the reach.
+const PLACES: usize = 20;
+const FIRST_PLACE: f32 = 0.16;
+const PLACE_STEP: f32 = 0.04;
+
+const fn place(k: usize) -> f32 {
+    FIRST_PLACE + PLACE_STEP * k as f32
+}
+
+/// What it costs for a river to come in at the second place, when the one above it comes in at the first.
+const SIDE_BY_SIDE: [[f32; PLACES]; PLACES] = {
+    /// Best distance between two confluences, along the reach
+    const APART: f32 = 0.14;
+    let mut out = [[0.0; PLACES]; PLACES];
+    let mut k = 0;
+    while k < PLACES * PLACES {
+        let (above, below) = (k / PLACES, k % PLACES);
+        let close = 1.0 - (place(below) - place(above)) / APART;
+        out[above][below] = if below < above { f32::INFINITY } else if close > 0.0 { 30.0 * close } else { 0.0 };
+        k += 1;
+    }
+    out
+};
+
 /// Where rivers that come from one side of `stem` meet it, the one that enters furthest upstream first: each is
 /// given by its start & its heading. Going down in the same order, they never cross each other.
 fn confluences(stem: &Reach, side: f32, comers: &[(Vec3, Vec3)], fjord: bool, cell_rad: f32) -> Vec<f32> {
-    const FIRST: f32 = 0.16;
-    const STEP: f32 = 0.04;
-    const COUNT: usize = 20;
-    /// Best distance between two confluences, along the reach
-    const APART: f32 = 0.14;
+    /// For one of them, what each place costs, whether that is sure, the least for it & all those above, and where the one
+    /// just above then comes in
+    struct Comer {
+        own: [f32; PLACES],
+        sure: [bool; PLACES],
+        all: [f32; PLACES],
+        above: [u32; PLACES],
+    }
+    if comers.is_empty() {
+        return Vec::new();
+    }
     let line = stem.stations.map(|s| s.pos);
-    let place = |k: usize| FIRST + STEP * k as f32;
-    let mut costs: Vec<[(f32, usize); COUNT]> = Vec::new();
-    for &(from, heading) in comers {
-        let own: [f32; COUNT] = std::array::from_fn(|k| {
-            let (at, trunk) = stem.crossing_from(place(k), side);
-            let way = Joining::new(from, heading, at.pos, trunk, side);
-            let straight = (from - at.pos).normalize();
-            let bent = |a: Vec3| 1.0 - a.dot(straight);
-            2.0 * bent(Joining::upstream(at.pos, trunk, side)) + 0.7 * bent(heading * -1.0) + 0.6 * way.length() / cell_rad + 20.0 * way.crosses(&line) as f32
-                // The sea only fills the lower half of the first cell of a fjord.
-                + if fjord && place(k) < 0.5 { 100.0 } else { 0.0 }
+    let bends: [(usize, f32); PLACES] = std::array::from_fn(|k| stem.bend_near(place(k), side));
+    // The sea only fills the lower half of the first cell of a fjord.
+    let sunk = |k: usize| if fjord && place(k) < 0.5 { 100.0 } else { 0.0 };
+    let cost = |(from, heading): (Vec3, Vec3), k: usize| -> f32 {
+        let (at, trunk) = stem.at_bend(bends[k]);
+        let way = Joining::new(from, heading, at, trunk, side);
+        let straight = (from - at).normalize();
+        let bent = |a: Vec3| 1.0 - a.dot(straight);
+        2.0 * bent(Joining::upstream(at, trunk, side)) + 0.7 * bent(heading * -1.0) + 0.6 * way.length() / cell_rad + 20.0 * way.crosses(&line) as f32 + sunk(k)
+    };
+    // That takes long, and few places are worth it. For all of them, first comes the least that it can be: for a way through
+    // no river, straight on both sides of its middle, less what rounding errors & the curve of the planet may change.
+    let dot = |a: [Lanes; 3], b: [Lanes; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let all = |v: Vec3| [v.x, v.y, v.z].map(Lanes::of);
+    let pieces: [(Vec3, Vec3); PIECES] = std::array::from_fn(|k| (line[k + 1] - line[k], (line[k + 1] - line[k]).normalize()));
+    let meetings: [([Lanes; 3], [Lanes; 3]); PLACES.div_ceil(LANES)] = std::array::from_fn(|block| {
+        let of: [(Vec3, Vec3); LANES] = std::array::from_fn(|k| {
+            let (piece, frac) = bends[(block * LANES + k).min(PLACES - 1)];
+            let (at, trunk) = (line[piece] + pieces[piece].0 * frac, pieces[piece].1);
+            (at, Joining::upstream(at, trunk, side))
         });
-        let above = costs.last().copied();
-        costs.push(std::array::from_fn(|k| {
-            let Some(above) = above else { return (own[k], 0) };
-            let (best, at) = (0..=k)
-                .map(|j| (above[j].0 + 30.0 * (1.0 - (place(k) - place(j)) / APART).max(0.0), j))
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .unwrap();
-            (own[k] + best, at)
-        }));
+        ([of.map(|m| m.0.x), of.map(|m| m.0.y), of.map(|m| m.0.z)].map(Lanes), [of.map(|m| m.1.x), of.map(|m| m.1.y), of.map(|m| m.1.z)].map(Lanes))
+    });
+    let mut all_comers: Vec<Comer> = comers.iter().map(|&(from, heading)| {
+        let mut own = [0.0; PLACES];
+        for (own, &(at, upstream)) in own.chunks_mut(LANES).zip(&meetings) {
+            let (from, heading) = (all(from), all(heading));
+            let away: [Lanes; 3] = std::array::from_fn(|d| from[d] - at[d]);
+            let far = dot(away, away).sqrt();
+            let bent = Lanes::of(2.7) - (Lanes::of(2.0) * dot(upstream, away) - Lanes::of(0.7) * dot(heading, away)) / far;
+            // From the points of `Joining`: how far its middle lies from that of a straight way
+            let aside: [Lanes; 3] = std::array::from_fn(|d| far * (Lanes::of(3.0 / 32.0) * heading[d] + Lanes::of(0.15) * upstream[d]));
+            let halves = [-0.5, 0.5].map(|half| { let way: [Lanes; 3] = std::array::from_fn(|d| aside[d] + Lanes::of(half) * away[d]); dot(way, way).sqrt() });
+            let least = bent + Lanes::of(0.6 / cell_rad) * (halves[0] + halves[1]) - Lanes::of(1.5e-6) / far - Lanes::of(5e-4);
+            own.copy_from_slice(&least.0[..own.len()]);
+        }
+        // Nothing is known of a place right where it comes from.
+        Comer { own: std::array::from_fn(|k| own[k].max(-1e30) + sunk(k)), sure: [false; PLACES], all: [0.0; PLACES], above: [0; PLACES] }
+    }).collect();
+    let mut changed = 0;
+    loop {
+        for n in changed..all_comers.len() {
+            let (above, comer) = all_comers.split_at_mut(n);
+            let (Some(above), comer) = (above.last(), &mut comer[0]) else {
+                comer[0].all = comer[0].own;
+                continue;
+            };
+            let (mut least, mut at) = ([f32::INFINITY; PLACES], [0u32; PLACES]);
+            for (j, beside) in SIDE_BY_SIDE.iter().enumerate() {
+                for k in 0..PLACES {
+                    let sum = above.all[j] + beside[k];
+                    at[k] = if sum < least[k] { j as u32 } else { at[k] };
+                    least[k] = if sum < least[k] { sum } else { least[k] };
+                }
+            }
+            comer.all = std::array::from_fn(|k| comer.own[k] + least[k]);
+            comer.above = at;
+        }
+        let last = &all_comers[all_comers.len() - 1].all;
+        let mut k = (0..PLACES).min_by(|&a, &b| last[a].total_cmp(&last[b])).unwrap();
+        let mut out = vec![0.0; comers.len()];
+        changed = usize::MAX;
+        for (n, comer) in all_comers.iter_mut().enumerate().rev() {
+            if !std::mem::replace(&mut comer.sure[k], true) {
+                comer.own[k] = cost(comers[n], k);
+                changed = n;
+            }
+            out[n] = place(k);
+            k = comer.above[k] as usize;
+        }
+        // All that the best places cost is sure, and the others cost more.
+        if changed == usize::MAX {
+            return out;
+        }
     }
-    let mut out = vec![0.0; comers.len()];
-    let Some(last) = costs.last() else { return out };
-    let mut k = (0..COUNT).min_by(|&a, &b| last[a].0.total_cmp(&last[b].0)).unwrap();
-    for (n, cost) in costs.iter().enumerate().rev() {
-        out[n] = place(k);
-        k = cost[k].1;
-    }
-    out
 }
 
 /// Strahler order of the cells that have a river, 0 elsewhere.
-fn strahler_orders(drainage: &Drainage, h: &[f32], has_river: impl Fn(usize) -> bool) -> Vec<u8> {
-    let mut order = vec![0u8; h.len()];
-    // Highest order among tributaries, and how many have it.
-    let mut best = vec![(0u8, 0u8); h.len()];
-    for &c in drainage.order.iter().rev() {
-        let i = c as usize;
+fn strahler_orders(mesh: &SphereMesh, net: &Drainage, land: &[u32], awaited: &[AtomicU8], has_river: impl Fn(usize) -> bool + Sync) -> Vec<u8> {
+    let orders: Vec<AtomicU8> = zeros(net.receiver.len());
+    down_rivers(net, land, awaited, |i| {
         if !has_river(i) {
-            continue;
+            return;
         }
-        let (top, count) = best[i];
-        order[i] = if count >= 2 { top + 1 } else { top.max(1) };
-        let r = drainage.receiver[i] as usize;
-        if r != i && h[r] > 0.0 {
-            let (top, count) = best[r];
-            best[r] = match order[i].cmp(&top) {
-                std::cmp::Ordering::Greater => (order[i], 1),
+        // Highest order among tributaries, and how many have it.
+        let (mut top, mut count) = (0, 0);
+        for order in net.donors(mesh, i).map(|d| orders[d].load(Relaxed)) {
+            (top, count) = match order.cmp(&top) {
+                std::cmp::Ordering::Greater => (order, 1),
                 std::cmp::Ordering::Equal => (top, count + 1),
                 std::cmp::Ordering::Less => (top, count),
             };
         }
+        orders[i].store(if count >= 2 { top + 1 } else { top.max(1) }, Relaxed);
+    });
+    orders.into_iter().map(AtomicU8::into_inner).collect()
+}
+
+/// Cells that flow into each one, in the order of `Drainage::order`.
+struct Donors {
+    /// Those of cell `i` are `cells[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32>,
+    cells: Vec<u32>,
+}
+
+impl Donors {
+    /// Those for which `flows` is true
+    fn of(mesh: &SphereMesh, net: &Drainage, flows: impl Fn(usize) -> bool + Sync) -> Self {
+        const RUN: usize = 4096;
+        let n = net.receiver.len();
+        let runs: Vec<(Vec<u32>, Vec<u8>)> = (0..n.div_ceil(RUN)).into_par_iter().map(|run| {
+            let (mut cells, mut counts) = (Vec::new(), Vec::with_capacity(RUN));
+            for i in run * RUN..n.min((run + 1) * RUN) {
+                let before = cells.len();
+                cells.extend(net.donors(mesh, i).filter(|&d| flows(d)).map(|d| d as u32));
+                counts.push((cells.len() - before) as u8);
+            }
+            (cells, counts)
+        }).collect();
+        let mut starts = Vec::with_capacity(n + 1);
+        starts.push(0);
+        runs.iter().flat_map(|r| &r.1).for_each(|&count| starts.push(starts[starts.len() - 1] + u32::from(count)));
+        Self { starts, cells: runs.iter().flat_map(|r| &r.0).copied().collect() }
     }
-    order
+}
+
+impl std::ops::Index<usize> for Donors {
+    type Output = [u32];
+    fn index(&self, i: usize) -> &[u32] {
+        &self.cells[self.starts[i] as usize..self.starts[i + 1] as usize]
+    }
 }
 
 impl Reach {
@@ -2661,6 +3078,19 @@ impl Reach {
     /// The same where a river from the left (`side` = 1) or from the right (-1) meets it without crossing any of
     /// its bends: upstream it swings to the other side, then it comes to meet the newcomer.
     fn crossing_from(&self, t: f32, side: f32) -> (Station, Vec3) {
+        let (k, frac) = self.bend_near(t, side);
+        let (pos, along) = self.at_bend((k, frac));
+        (Station { pos, ..Station::mix(&self.stations[k], &self.stations[k + 1], frac) }, along)
+    }
+
+    /// Place & direction of the flow where `bend_near` says.
+    fn at_bend(&self, (k, frac): (usize, f32)) -> (Vec3, Vec3) {
+        let (a, b) = (self.stations[k].pos, self.stations[k + 1].pos);
+        ((a + (b - a) * frac).normalize(), (b - a).normalize())
+    }
+
+    /// The piece of the reach that `crossing_from` finds, & where along it.
+    fn bend_near(&self, t: f32, side: f32) -> (usize, f32) {
         use std::f32::consts::PI;
         let (from, to) = (self.stations[0].phase, self.stations[PIECES].phase);
         // Phases go down with the water: odd multiples of PI bring it from the right to the left.
@@ -2674,14 +3104,10 @@ impl Reach {
         let clear = |turn: f32| side == 0.0 || [0.0, 1.2, 2.4].iter().all(|ahead| !has_oxbow(turn + OXBOW_TURN + ahead));
         let around = || [0.0f32, 1.0, -1.0, 2.0, -2.0].into_iter().map(|n| nearest + n * every).filter(|&turn| within(turn));
         let turn = around().find(|&turn| clear(turn)).or_else(|| around().next()).unwrap_or(nearest);
-        let (k, frac) = match self.stations.windows(2).position(|w| turn <= w[0].phase && turn >= w[1].phase && w[0].phase > w[1].phase) {
+        match self.stations.windows(2).position(|w| turn <= w[0].phase && turn >= w[1].phase && w[0].phase > w[1].phase) {
             Some(k) => (k, (self.stations[k].phase - turn) / (self.stations[k].phase - self.stations[k + 1].phase)),
             None => (k, t * PIECES as f32 - k as f32),
-        };
-        let (a, b) = (&self.stations[k], &self.stations[k + 1]);
-        let mut at = Station::mix(a, b, frac);
-        at.pos = at.pos.normalize();
-        (at, (b.pos - a.pos).normalize())
+        }
     }
 
     /// Where brooks may end near `t`: the bends of a wide river leave another place to those of each side.
@@ -2705,15 +3131,20 @@ impl Reach {
     }
 
 
-    /// The bed comes down with the ground, whose altitude is `ground_m`, as soon as it can: the country around would
+    /// Its stations between both ends, with `cell`, but for those that lie as low as its end already.
+    fn above_its_end(&self, cell: usize) -> [Option<(Vec3, usize)>; PIECES - 1] {
+        let end_m = self.stations[PIECES].bed_m;
+        std::array::from_fn(|k| { let s = &self.stations[k + 1]; (s.bed_m > end_m).then_some((s.pos, cell)) })
+    }
+
+    /// The bed comes down with the ground, whose altitude there is `ground_m`, as soon as it can: the country around would
     /// see it pass on a dyke. Both ends stay where they are.
-    fn settle(mut self, ground_m: impl Fn(Vec3) -> f32) -> Self {
+    fn settle(&mut self, ground_m: &[f32]) {
         let end_m = self.stations[PIECES].bed_m;
         for k in 1..PIECES {
             let (above_m, s) = (self.stations[k - 1].bed_m, &mut self.stations[k]);
-            s.bed_m = s.bed_m.min(ground_m(s.pos)).min(above_m).max(end_m);
+            s.bed_m = s.bed_m.min(ground_m[k - 1]).min(above_m).max(end_m);
         }
-        self
     }
 
     /// Distance from `p` to the curve, side of the curve it lies on (1 or -1), and the river there.
@@ -2772,12 +3203,39 @@ mod tests {
     /// Rivers seen from afar (~100 m3/s).
     const SIZE_RIVER: f32 = 0.011;
     use crate::{WorldPipeline, WorldSnapshot};
-    use world_core::WorldParams;
+    use world_core::{Stroke, Tool, WorldParams};
 
     fn world() -> WorldSnapshot {
         let mut p = WorldParams::default();
         p.mesh.subdivision = 6;
         WorldPipeline::new().generate(p)
+    }
+
+    /// Rivers that a stroke does not reach come from the former network: this must never show.
+    #[test]
+    fn rivers_follow_a_stroke_as_if_made_anew() {
+        let mut params = WorldParams::default();
+        params.mesh.subdivision = 6;
+        let mut pipe = WorldPipeline::new();
+        let bare = pipe.generate(params.clone());
+        let h = &bare.elevation.elevation_m;
+        let delta = (0..h.len()).find(|&i| bare.rivers.has_delta(i)).unwrap();
+        let river = (0..h.len()).filter(|&i| h[i] > 200.0).max_by(|&a, &b| bare.rivers.discharge[a].total_cmp(&bare.rivers.discharge[b])).unwrap();
+        let stroke = |tool, cell: usize, radius_km, amount| {
+            let (lat, lon) = bare.mesh.positions[cell].to_lat_lon();
+            Stroke { tool, radius_km, hardness: 0.5, amount, biome: None, path: vec![[f64::from(lat).to_degrees(), f64::from(lon).to_degrees()]] }
+        };
+        let raise = stroke(Tool::Raise, river, 200.0, 1500.0);
+        // Painted one after the other, then the last two undone
+        let steps = [vec![raise.clone()], vec![raise.clone(), stroke(Tool::Raise, delta, 150.0, -300.0)], vec![raise.clone(), stroke(Tool::Raise, delta, 150.0, -300.0), stroke(Tool::Rough, delta, 250.0, 0.8)], vec![raise]];
+        for (k, edits) in steps.into_iter().enumerate() {
+            params.edits = edits;
+            let (next, anew) = (pipe.generate(params.clone()).rivers, WorldPipeline::new().generate(params.clone()).rivers);
+            assert!(next.receiver == anew.receiver && next.offsets == anew.offsets && next.pools == anew.pools && next.delta_of == anew.delta_of, "step {k}");
+            let apart = next.reaches.iter().zip(&anew.reaches).filter(|(a, b)| format!("{a:?}") != format!("{b:?}")).count();
+            assert_eq!(apart, 0, "of {} reaches, step {k}", next.reaches.len());
+            assert_eq!(format!("{:?}", next.deltas), format!("{:?}", anew.deltas), "step {k}");
+        }
     }
 
     #[test]
@@ -3225,6 +3683,89 @@ mod tests {
     }
 
     /// The winding line that water follows along a course, as `Channel::at` draws it close up, and its width.
+    #[test]
+    fn rivers_meet_where_it_costs_least() {
+        let mut met = 0;
+        for (n, cell_rad) in (0..3000u32).zip([0.00157, 0.04].into_iter().cycle()) {
+            let at = |x: f32, y: f32| Vec3::new(1.0, x * cell_rad, y * cell_rad).normalize();
+            let chance = |k: u32| hash01(n * 64 + k);
+            let wind = |k: u32| 0.6 * (chance(k) - 0.5);
+            let station = |pos: Vec3, phase: f32| Station {
+                pos, phase, size: 0.01, bed_m: 1.0, inland: 1.0, glacial: 0.0, plain: 0.0, order: 1.0, sinuous: 0.0, braided: 0.0, flare: 0.0,
+                wet: 1.0, flow: 0.01, pool: 0.0, salt: 0.0, loose: 1.0, lift_m: 0.0,
+            };
+            let first = 800.0 * chance(0);
+            let (from, to) = (station(at(-0.5, wind(1)), first), station(at(0.5, wind(2)), first - 300.0 * chance(3).powi(3)));
+            let (stem, side, fjord) = (Reach::curve(from, at(wind(4), wind(5)), to), if n / 2 % 2 == 0 { 1.0 } else { -1.0 }, n % 7 == 0);
+            let comers: Vec<(Vec3, Vec3)> = (0..n % 4 + 1).map(|k| {
+                let start = at(wind(6 + 2 * k), 0.6 * side * (chance(7 + 2 * k) - 0.2));
+                (start, (at(0.0, 0.0) - start).normalize())
+            }).collect();
+            // All costs in full
+            let line = stem.stations.map(|s| s.pos);
+            let mut costs: Vec<[(f32, usize); PLACES]> = Vec::new();
+            for &(from, heading) in &comers {
+                let above = costs.last().copied();
+                costs.push(std::array::from_fn(|k| {
+                    let (at, trunk) = stem.crossing_from(place(k), side);
+                    let (way, straight) = (Joining::new(from, heading, at.pos, trunk, side), (from - at.pos).normalize());
+                    let bent = |a: Vec3| 1.0 - a.dot(straight);
+                    let length: f32 = (0..12).map(|k| (way.at((k + 1) as f32 / 12.0) - way.at(k as f32 / 12.0)).length()).sum();
+                    let own = 2.0 * bent(Joining::upstream(at.pos, trunk, side)) + 0.7 * bent(heading * -1.0) + 0.6 * length / cell_rad + 20.0 * way.crosses(&line) as f32
+                        + if fjord && place(k) < 0.5 { 100.0 } else { 0.0 };
+                    let Some(above) = above else { return (own, 0) };
+                    let (best, at) = (0..=k).map(|j| (above[j].0 + 30.0 * (1.0 - (place(k) - place(j)) / 0.14).max(0.0), j)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                    (own + best, at)
+                }));
+            }
+            let last = costs[costs.len() - 1];
+            let mut k = (0..PLACES).min_by(|&a, &b| last[a].0.total_cmp(&last[b].0)).unwrap();
+            let mut plain = vec![0.0; comers.len()];
+            for (n, cost) in costs.iter().enumerate().rev() {
+                plain[n] = place(k);
+                k = cost[k].1;
+            }
+            assert_eq!(confluences(&stem, side, &comers, fjord, cell_rad), plain, "rivers {n}");
+            met += plain.windows(2).filter(|w| w[1] > w[0]).count();
+        }
+        assert!(met > 1000, "Only {met} rivers come in below another one");
+    }
+
+    #[test]
+    fn lines_cross_as_often_as_their_pieces_do() {
+        for n in 0..2000u32 {
+            let line = |of: u32, count: u32| -> Vec<Vec3> {
+                (0..count).map(|k| Vec3::new(1.0, 1e-3 * hash01(n * 997 + of + 2 * k), 1e-3 * hash01(n * 997 + of + 2 * k + 1)).normalize()).collect()
+            };
+            let (a, b) = (line(0, n % 13 + 1), line(101, n % 31));
+            let (east, north) = a[0].normalize().tangent_basis();
+            let flat = |p: Vec3| ((p - a[0]).dot(east), (p - a[0]).dot(north));
+            let turn = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+            let cross = |v: &[Vec3], w: &[Vec3]| {
+                let (a, b, c, d) = (flat(v[0]), flat(v[1]), flat(w[0]), flat(w[1]));
+                turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0
+            };
+            assert_eq!(cuts(&a, &b), a.windows(2).map(|v| b.windows(2).filter(|w| cross(v, w)).count()).sum::<usize>(), "lines {n}");
+        }
+    }
+
+    #[test]
+    fn many_points_are_drawn_where_each_one_would_be() {
+        let noise = Noise3D::new(5);
+        let points: Vec<Vec3> = (0..30_003).map(|i| {
+            let t = i as f32;
+            Vec3::new((t * 0.37).sin(), (t * 0.73).cos(), (t * 0.11).sin()).normalize()
+        }).collect();
+        for cell_rad in [0.00157, 0.0094, 0.04] {
+            let mut drawn = points.clone();
+            drawn_all(cell_rad, &noise, &mut drawn, COURSE_NYQUIST);
+            for (&p, a) in points.iter().zip(drawn) {
+                let b = drawn_at(cell_rad, &noise, p, COURSE_NYQUIST);
+                assert_eq!([a.x, a.y, a.z].map(f32::to_bits), [b.x, b.y, b.z].map(f32::to_bits), "{p:?}, cells of {cell_rad}");
+            }
+        }
+    }
+
     fn thread(course: &[Station]) -> Vec<(Vec3, f32)> {
         let mut out = Vec::new();
         for pair in course.windows(2) {

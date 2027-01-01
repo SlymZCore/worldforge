@@ -1,10 +1,11 @@
 //! Rocks of each cell: plate tectonics decides which pile of rocks lies under a region.
 
-use crate::refine::BROAD_RAD;
+use crate::refine::{band_near, eight, BROAD_RAD};
 use rayon::prelude::*;
 use world_core::math::{smoothstep, Vec3};
 use world_core::noise::Noise3D;
 use world_core::rock::{RockTables, SUITES};
+use world_core::sphere::RUN;
 use world_core::{BoundaryType, ElevationState, SphereMesh, Suite, TectonicState, WorldSeed};
 
 /// Rocks of the world.
@@ -13,39 +14,72 @@ pub struct GeologyState {
     pub suite: Vec<Suite>,
 }
 
-pub fn run_geology(mesh: &SphereMesh, seed: WorldSeed, tec: &TectonicState, raw: &ElevationState) -> GeologyState {
-    let noise = Noise3D::new(seed.stage_u64("geology"));
-    let suite = (0..mesh.cell_count()).into_par_iter().map(|i| pick(mesh, &noise, tec, raw, i)).collect();
+/// Three independent fields in about [-1, 1], and how far the work of collisions strays, 1 being the average.
+type Province = [f32; 4];
+
+/// `known` are the `provinces`, if they are.
+pub fn run_geology(mesh: &SphereMesh, seed: WorldSeed, tec: &TectonicState, raw: &ElevationState, known: Option<Vec<Province>>) -> GeologyState {
+    let known = known.unwrap_or_default();
+    let mut suite = vec![Suite::OceanFloor; mesh.cell_count()];
+    each_run(mesh, seed, &mut suite, |i| known.is_empty() && tec.is_continental[i] || !tec.is_continental[i] && raw.elevation_m[i] > 0.0, |i, province, suite| {
+        *suite = pick(mesh, province.or(known.get(i).copied()).unwrap_or_default(), tec, raw, i);
+    });
     GeologyState { suite }
 }
 
-fn pick(mesh: &SphereMesh, noise: &Noise3D, tec: &TectonicState, raw: &ElevationState, i: usize) -> Suite {
-    use BoundaryType as B;
-    let p = mesh.positions[i];
-    // Three independent fields in about [-1, 1]: provinces are 1000 to 2000 km wide.
-    let field = |o: Vec3, f: f32| (noise.fbm(p + o, 3, f, 2.1, 0.5) * 2.6).clamp(-1.0, 1.0);
-    let (a, b, c) = (field(Vec3::new(2.3, 9.1, 4.7), 4.0), field(Vec3::new(7.9, 1.2, 8.8), 4.6), field(Vec3::new(5.1, 6.6, 0.4), 9.0));
-    // Fine cells show how ragged the limits of provinces are.
-    let ragged = |o: Vec3| if mesh.avg_edge_rad < BROAD_RAD { noise.fbm(p + o, 4, 36.0, 2.1, 0.6) } else { 0.0 };
-    let (a, b, c) = (a + 0.7 * ragged(Vec3::new(1.4, 3.9, 7.2)), b + 0.7 * ragged(Vec3::new(8.6, 5.5, 2.7)), c + 0.7 * ragged(Vec3::new(4.1, 0.8, 9.3)));
-    let (h, border) = (raw.elevation_m[i], tec.boundary_type[i]);
+/// Those of each continent, which `run_geology` needs most time for. They do not depend on the relief.
+pub fn provinces(mesh: &SphereMesh, seed: WorldSeed, tec: &TectonicState) -> Vec<Province> {
+    let mut all = vec![[0.0f32; 4]; mesh.cell_count()];
+    each_run(mesh, seed, &mut all, |i| tec.is_continental[i], |_, province, own| *own = province.unwrap_or_default());
+    all
+}
 
+/// Calls `f` for each cell with its province where it is `wanted`, and its place in `out`.
+fn each_run<T: Send>(mesh: &SphereMesh, seed: WorldSeed, out: &mut [T], wanted: impl Fn(usize) -> bool + Sync, f: impl Fn(usize, Option<Province>, &mut T) + Sync) {
+    let noise = Noise3D::new(seed.stage_u64("geology"));
+    // Provinces are 1000 to 2000 km wide.
+    let fields = [(Vec3::new(2.3, 9.1, 4.7), 4.0), (Vec3::new(7.9, 1.2, 8.8), 4.6), (Vec3::new(5.1, 6.6, 0.4), 9.0)];
+    // Fine cells show how ragged the limits of provinces are.
+    let (apart, stray) = ([Vec3::new(1.4, 3.9, 7.2), Vec3::new(8.6, 5.5, 2.7), Vec3::new(4.1, 0.8, 9.3)], Vec3::new(6.4, 7.7, 1.9));
+    let fine = mesh.avg_edge_rad < BROAD_RAD;
+    out.par_chunks_mut(RUN).enumerate().for_each(|(run, out)| {
+        let mut ragged = noise.trio(apart, 4, 36.0, 2.1, 0.6, f32::INFINITY);
+        let first = run * RUN;
+        let (of, others): (Vec<usize>, Vec<usize>) = (first..first + out.len()).partition(|&i| wanted(i));
+        for cells in of.chunks(8) {
+            let at = |o: Vec3| eight(|k| mesh.positions[cells[k.min(cells.len() - 1)]] + o);
+            let [a, b, c] = fields.map(|(o, freq)| band_near(&noise, &at(o), 3, freq, 2.1, 0.5, f32::INFINITY).map(|v| (v * 2.6).clamp(-1.0, 1.0)));
+            let (ragged, stray) = if fine { (ragged(&at(Vec3::ZERO)), band_near(&noise, &at(stray), 4, 36.0, 2.1, 0.6, f32::INFINITY)) } else { ([[0.0; 8]; 3], [0.0; 8]) };
+            for (k, &i) in cells.iter().enumerate() {
+                let [a, b, c] = [a[k] + 0.7 * ragged[0][k], b[k] + 0.7 * ragged[1][k], c[k] + 0.7 * ragged[2][k]];
+                f(i, Some([a, b, c, 1.0 + 1.2 * stray[k]]), &mut out[i - first]);
+            }
+        }
+        others.into_iter().for_each(|i| f(i, None, &mut out[i - first]));
+    });
+}
+
+fn pick(mesh: &SphereMesh, [a, b, c, stray]: Province, tec: &TectonicState, raw: &ElevationState, i: usize) -> Suite {
+    use BoundaryType as B;
+    let (h, border) = (raw.elevation_m[i], tec.boundary_type[i]);
+    if !tec.is_continental[i] && h <= 0.0 {
+        return if tec.hotspot_lift_m[i] > 180.0 { Suite::FloodBasalt } else { Suite::OceanFloor };
+    }
     if !tec.is_continental[i] {
         return if tec.hotspot_lift_m[i] > 180.0 {
             Suite::FloodBasalt
-        } else if h > 0.0 && matches!(border, B::SubductionOceanic | B::SubductionContinental) {
+        } else if matches!(border, B::SubductionOceanic | B::SubductionContinental) {
             Suite::VolcanicArc
-        } else if h > 0.0 {
-            if c > 0.25 { Suite::CarbonatePlatform } else { Suite::VolcanicArc }
+        } else if c > 0.25 {
+            Suite::CarbonatePlatform
         } else {
-            Suite::OceanFloor
+            Suite::VolcanicArc
         };
     }
     if tec.hotspot_lift_m[i] > 320.0 + 200.0 * c {
         return Suite::FloodBasalt;
     }
 
-    let stray = 1.0 + 1.2 * ragged(Vec3::new(6.4, 7.7, 1.9));
     let (young, belt_km) = (tec.orogeny_lift_m[i] * stray, tec.belt_dist_km[i] * stray);
     match border {
         // Slices of the vanished ocean floor are pinched along the suture.
@@ -140,6 +174,14 @@ mod tests {
             assert!(share < 0.40, "{s:?} covers {share} of the land");
         }
         assert!(kinds >= 11, "Only {kinds} provinces on land");
+    }
+
+    #[test]
+    fn provinces_known_ahead_make_the_same_rocks() {
+        let w = world();
+        let seed = WorldSeed::from_str(&w.params.seed);
+        let ahead = run_geology(&w.mesh, seed, &w.tectonics, &w.raw_elevation, Some(provinces(&w.mesh, seed, &w.tectonics)));
+        assert!(ahead.suite == w.geology.suite);
     }
 
     #[test]

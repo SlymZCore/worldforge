@@ -579,7 +579,7 @@
           <button id="btnSketchUndo" class="swatch" title="Annuler (Ctrl+Z)" aria-label="Annuler">↶</button>
           <button id="btnSketchRedo" class="swatch" title="Rétablir (Ctrl+Y)" aria-label="Rétablir">↷</button>
           <button id="btnSketchClear" class="swatch">Tout effacer</button>
-          <button id="btnSketchWorld" class="swatch" title="Remplace le dessin par les continents et les montagnes du monde affiché">Partir du monde actuel</button>
+          <button id="btnSketchWorld" class="swatch" title="Remplace le dessin par les continents et les montagnes du monde affiché, avec les biomes qui y avaient été peints ; les autres restent au climat">Partir du monde actuel</button>
         </div>
         <div class="sketch-group">
           <button id="btnSketchRef" class="swatch" title="Affiche une image par-dessus le papier pour en suivre les traits ; elle ne fait pas partie du dessin">Image de référence…</button>
@@ -599,6 +599,10 @@
           </div>
         </div>
       </div>
+      <div class="sketch-bar sketch-biomes">
+        <span title="Facultatif : là où rien n'est peint, le climat décide du biome">Biomes</span>
+        <div id="sketchBiomes" class="sketch-group" role="group" aria-label="Biomes à peindre sur les terres"></div>
+      </div>
       <div class="sketch-stage">
         <div id="sketchSheet">
           <canvas id="sketchCanvas" width="4096" height="2048"></canvas>
@@ -609,7 +613,7 @@
         <button id="sketchZoom" class="swatch hidden" title="Revoir toute la carte"></button>
       </div>
       <div class="sketch-bar sketch-foot">
-        <p>Ton dessin est respecté, le reste (relief, fleuves, îles volcaniques) naît tout seul. Les bords gauche et droit se touchent. La carte étire les pôles : le pinceau s'y élargit pour garder sa taille sur le globe.<br />Molette : taille du pinceau. Ctrl + molette : zoom. Une fois zoomé, flèches du clavier, clic molette + glisser ou Espace + glisser : déplacer la carte.</p>
+        <p>Ton dessin est respecté, le reste (relief, fleuves, îles volcaniques) naît tout seul, et les biomes aussi là où tu n'en peins pas. Les bords gauche et droit se touchent. La carte étire les pôles : le pinceau s'y élargit pour garder sa taille sur le globe.<br />Molette : taille du pinceau. Ctrl + molette : zoom. Une fois zoomé, flèches du clavier, clic molette + glisser ou Espace + glisser : déplacer la carte.</p>
         <div class="sketch-slider" title="À gauche, les côtes suivent le trait ; à droite, elles s'en écartent et d'autres reliefs apparaissent">
           <label for="sketchFreedom">Fidélité au dessin</label>
           <small>suit mon dessin</small>
@@ -688,6 +692,7 @@
   <script src="/app.js"></script>
   <script src="/render.js"></script>
   <script src="/water.js"></script>
+  <script src="/treegen.js"></script>
   <script src="/trees.js"></script>
   <script src="/geology.js"></script>
   <script src="/occlusion.js"></script>

@@ -185,8 +185,17 @@ pub struct Surface {
 fn thaw_degree_days(t: f32) -> f32 {
     // Close to the mean positive part of a normal law of deviation 4.5 deg C, without its tail
     const REACH_C: f32 = 8.0;
-    let warm = if t.abs() < REACH_C { (t + REACH_C).powi(2) / (4.0 * REACH_C) } else { t.max(0.0) };
+    // Both are worked out, or eight climates could not be at once.
+    let (mild, warm) = ((t + REACH_C).powi(2) / (4.0 * REACH_C), t.max(0.0));
+    let warm = if t.abs() < REACH_C { mild } else { warm };
     DAYS_PER_MONTH * warm
+}
+
+/// Snow that falls in a pair of months, minus what could melt there, from the temperature & the rain of each (mm of water).
+#[inline]
+fn snow_kept_mm(t: f32, rain_mm: f32) -> f32 {
+    let snow = rain_mm * (1.0 - smoothstep(-1.0, 3.5, t));
+    2.0 * (snow - MELT_MM_PER_DEGREE_DAY * thaw_degree_days(t))
 }
 
 impl Site {
@@ -205,11 +214,7 @@ impl Site {
     pub fn snow_balance_mm(&self, warmer_c: f32) -> f32 {
         let (t, r) = (self.months(), self.rains());
         (0..6)
-            .map(|k| {
-                let t = t[k] + warmer_c;
-                let snow = r[k] * (1.0 - smoothstep(-1.0, 3.5, t));
-                2.0 * (snow - MELT_MM_PER_DEGREE_DAY * thaw_degree_days(t))
-            })
+            .map(|k| snow_kept_mm(t[k] + warmer_c, r[k]))
             .sum()
     }
 
@@ -222,6 +227,28 @@ impl Site {
             if self.snow_balance_mm(mid) > 0.0 { low = mid } else { high = mid }
         }
         (self.elev_m.max(0.0) - 0.5 * (low + high) / lapse_c_per_km * 1000.0).max(0.0)
+    }
+
+    /// `snowline_m` of several points at once, for hardly more than one of them.
+    pub fn snowlines_m<const N: usize>(sites: &[Self; N], lapse_c_per_km: f32) -> [f32; N] {
+        let t: [[f32; N]; 6] = std::array::from_fn(|k| std::array::from_fn(|n| sites[n].months()[k]));
+        let r: [[f32; N]; 6] = std::array::from_fn(|k| std::array::from_fn(|n| sites[n].rains()[k]));
+        let (mut low, mut high) = ([-80.0f32; N], [80.0f32; N]);
+        for _ in 0..18 {
+            let (mut mid, mut balance) = ([0.0f32; N], [0.0f32; N]);
+            for n in 0..N {
+                mid[n] = 0.5 * (low[n] + high[n]);
+            }
+            for k in 0..6 {
+                for n in 0..N {
+                    balance[n] += snow_kept_mm(t[k][n] + mid[n], r[k][n]);
+                }
+            }
+            for n in 0..N {
+                (low[n], high[n]) = if balance[n] > 0.0 { (mid[n], high[n]) } else { (low[n], mid[n]) };
+            }
+        }
+        std::array::from_fn(|n| (sites[n].elev_m.max(0.0) - 0.5 * (low[n] + high[n]) / lapse_c_per_km * 1000.0).max(0.0))
     }
 
     /// Köppen-Geiger class, with the thresholds of Peel et al. (2007): 0 deg C between C & D, and
@@ -562,6 +589,16 @@ mod tests {
             cycle.rain[k] = 0.5 * (mm[a] + mm[b]) / rain_mm;
         }
         Site { elev_m, temp_c, rain_mm, cycle, slope: 0.01, alpine: 0.0, alluvium: 0.0, delta: 0.0, salt: 0.0, sand: 0.0, lava: 0.0, ash: 0.0 }
+    }
+
+    #[test]
+    fn snow_lines_are_the_same_one_by_one() {
+        let sites: [Site; 64] = std::array::from_fn(|k| {
+            let year = std::array::from_fn(|m| (m as f32 - 5.5).abs() * -0.05 * (k * 53 % 97) as f32);
+            let site = station(90.0 * k as f32, year, std::array::from_fn(|m| (m * k % 7) as f32));
+            Site { temp_c: 1.1 * k as f32 - 40.0, rain_mm: (k * 37 % 11) as f32 * 150.0, ..site }
+        });
+        assert_eq!(Site::snowlines_m(&sites, 6.5), sites.map(|s| s.snowline_m(6.5)));
     }
 
     /// Rounded climate normals of real places

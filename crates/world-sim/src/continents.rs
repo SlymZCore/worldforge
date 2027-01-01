@@ -8,6 +8,7 @@
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use world_core::math::Vec3;
 use world_core::noise::Noise3D;
 use world_core::{SphereMesh, WorldSeed};
@@ -60,9 +61,7 @@ pub fn lay_out(mesh: &SphereMesh, seed: WorldSeed, nuclei: &[Vec3], share: f32) 
             inside + 0.55 * shape.fbm(p, 6, 2.3, 2.05, 0.55)
         })
         .collect();
-    let mut sorted = depth.clone();
-    sorted.sort_unstable_by(|a, b| b.total_cmp(a));
-    let edge = sorted[((share * depth.len() as f32) as usize).min(depth.len() - 1)];
+    let edge = *depth.clone().select_nth_unstable_by(((share * depth.len() as f32) as usize).min(depth.len() - 1), |a, b| b.total_cmp(a)).1;
     let mut continental: Vec<bool> = depth.iter().map(|&d| d > edge).collect();
     for i in small_patches(mesh, |i| continental[i] as u16, POCKET) {
         continental[i] = !continental[i];
@@ -70,8 +69,44 @@ pub fn lay_out(mesh: &SphereMesh, seed: WorldSeed, nuclei: &[Vec3], share: f32) 
     continental
 }
 
-/// Cells of the patches of equal `kind` that cover less than `share` of the planet.
-pub fn small_patches(mesh: &SphereMesh, kind: impl Fn(usize) -> u16, share: f32) -> Vec<usize> {
+/// Cells of the patches of equal `kind` that cover less than `share` of the planet, in order.
+pub fn small_patches(mesh: &SphereMesh, kind: impl Fn(usize) -> u16 + Sync, share: f32) -> Vec<usize> {
+    let n = mesh.cell_count();
+    let limit = (share * n as f32) as usize;
+    // Each cell leads to one with a lower number in the same patch, down to the first of all: threads may shorten or
+    // join these ways in any order.
+    let next: Vec<AtomicU32> = (0..n as u32).into_par_iter().map(AtomicU32::new).collect();
+    let to = |i: u32| next[i as usize].load(Relaxed);
+    let first = |mut i: u32| loop {
+        let (near, far) = (to(i), to(to(i)));
+        if near == far {
+            return far;
+        }
+        next[i as usize].store(far, Relaxed);
+        i = far;
+    };
+    (0..n).into_par_iter().with_min_len(4096).for_each(|i| {
+        for &nb in mesh.neighbors_of(i).iter().filter(|&&nb| (nb as usize) < i && kind(nb as usize) == kind(i)) {
+            let (mut a, mut b) = (first(nb), first(i as u32));
+            while a != b {
+                let (low, high) = (a.min(b), a.max(b));
+                if next[high as usize].compare_exchange(high, low, Relaxed, Relaxed).is_ok() {
+                    break;
+                }
+                (a, b) = (low, first(high));
+            }
+        }
+    });
+    let firsts: Vec<u32> = (0..n as u32).into_par_iter().map(first).collect();
+    let sizes: Vec<AtomicU32> = (0..n).into_par_iter().map(|_| AtomicU32::new(0)).collect();
+    let small = |i: usize| (sizes[firsts[i] as usize].load(Relaxed) as usize) < limit;
+    // Large ones need no exact count.
+    (0..n).into_par_iter().filter(|&i| small(i)).for_each(|i| { sizes[firsts[i] as usize].fetch_add(1, Relaxed); });
+    (0..n).into_par_iter().filter(|&i| small(i)).collect()
+}
+
+#[cfg(test)]
+fn small_patches_one_by_one(mesh: &SphereMesh, kind: impl Fn(usize) -> u16, share: f32) -> Vec<usize> {
     let n = mesh.cell_count();
     let limit = (share * n as f32) as usize;
     let mut seen = vec![false; n];
@@ -103,11 +138,10 @@ pub fn small_patches(mesh: &SphereMesh, kind: impl Fn(usize) -> u16, share: f32)
 
 /// Distance of each cell to the nearest one where `from` holds, in cells.
 pub fn hops_from(mesh: &SphereMesh, from: impl Fn(usize) -> bool) -> Vec<f32> {
-    let mut hops = vec![f32::INFINITY; mesh.cell_count()];
-    let mut queue: VecDeque<usize> = (0..hops.len()).filter(|&i| from(i)).collect();
-    for &i in &queue {
-        hops[i] = 0.0;
-    }
+    let mut hops: Vec<f32> = (0..mesh.cell_count()).map(|i| if from(i) { 0.0 } else { f32::INFINITY }).collect();
+    // The others lead nowhere.
+    let edge = |&i: &usize| hops[i] == 0.0 && mesh.neighbors_of(i).iter().any(|&nb| hops[nb as usize] > 0.0);
+    let mut queue: VecDeque<usize> = (0..hops.len()).filter(edge).collect();
     while let Some(i) = queue.pop_front() {
         for &nb in mesh.neighbors_of(i) {
             if hops[nb as usize] == f32::INFINITY {
@@ -128,9 +162,12 @@ pub fn flood_levels(mesh: &SphereMesh, elevation_m: &[f32], continental: &[bool]
     let mut heap = BinaryHeap::new();
     for i in (0..level.len()).filter(|&i| !continental[i]) {
         level[i] = elevation_m[i];
-        heap.push(Reverse((key(level[i]), i)));
+        // The middle of an ocean leads nowhere.
+        if mesh.neighbors_of(i).iter().any(|&nb| continental[nb as usize]) {
+            heap.push(Reverse((key(level[i]), i)));
+        }
     }
-    if heap.is_empty() {
+    if continental.iter().all(|&c| c) {
         return elevation_m.to_vec();
     }
     while let Some(Reverse((k, i))) = heap.pop() {
@@ -185,6 +222,18 @@ mod tests {
             }
         }
         assert!((seas as f32) < 0.03 * lands as f32, "{seas} cells of inland seas for {lands} of land");
+    }
+
+    #[test]
+    fn patches_are_found_from_all_threads() {
+        let mesh = SphereMesh::generate(6);
+        let noise = Noise3D::new(7);
+        for (freq, share) in [(3.0, 0.01), (20.0, 0.001), (90.0, 0.0002), (0.1, 0.5)] {
+            let kind = |i: usize| (4.0 * noise.fbm(mesh.positions[i], 3, freq, 2.0, 0.5) + 4.0) as u16;
+            let mut plain = small_patches_one_by_one(&mesh, kind, share);
+            plain.sort_unstable();
+            assert!(small_patches(&mesh, kind, share) == plain && (freq < 1.0 || !plain.is_empty()), "{freq}");
+        }
     }
 
     #[test]

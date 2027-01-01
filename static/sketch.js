@@ -13,6 +13,22 @@ const ZONES = [
   { letter: "a", color: [242, 142, 36] },
   { letter: "t", color: [30, 58, 138] },
 ];
+// Biomes that can be painted over the land, those of Biome::PAINTED in the same order; the first one leaves it to the climate.
+const BIOMES = [
+  { letter: "_" },
+  { letter: "A", color: [240, 248, 255], name: "Calotte glaciaire", hint: "Glace et neige toute l'année" },
+  { letter: "B", color: [158, 164, 176], name: "Toundra", hint: "Mousses et lichens sur un sol gelé" },
+  { letter: "C", color: [24, 84, 104], name: "Taïga", hint: "Forêt de conifères aux hivers rudes" },
+  { letter: "D", color: [18, 92, 26], name: "Forêt tempérée", hint: "Feuillus, pluies toute l'année" },
+  { letter: "E", color: [206, 226, 110], name: "Prairie", hint: "Steppe et prairie tempérées, presque sans arbres" },
+  { letter: "F", color: [196, 178, 160], name: "Désert froid", hint: "Sec, avec des hivers glacés" },
+  { letter: "G", color: [150, 132, 30], name: "Maquis", hint: "Climat méditerranéen : étés secs, hivers doux" },
+  { letter: "H", color: [250, 204, 92], name: "Désert chaud", hint: "Un désert comme le Sahara, presque sans pluie" },
+  { letter: "I", color: [214, 122, 84], name: "Brousse", hint: "Buissons épars, semi-aride" },
+  { letter: "J", color: [246, 236, 40], name: "Savane", hint: "Hautes herbes et arbres isolés, une saison des pluies" },
+  { letter: "K", color: [60, 214, 150], name: "Forêt tropicale sèche", hint: "Chaude, avec une longue saison sèche" },
+  { letter: "L", color: [0, 58, 52], name: "Forêt tropicale humide", hint: "Jungle, chaude et pluvieuse toute l'année" },
+];
 const SKETCH_KEY = "worldforge-sketch";
 const MAX_UNDO = 40;
 const MIN_BRUSH_KM = 20;
@@ -23,7 +39,10 @@ const TRACE_PIXELS = 1.3e6; // size at which trace.js reads all images
 const sketch = {
   zones: new Uint8Array(SKETCH_W * SKETCH_H),
   runs: `w${SKETCH_W * SKETCH_H}`, // the zones as text, but for the stroke being drawn
+  biomes: new Uint8Array(SKETCH_W * SKETCH_H), // painted over the land
+  biomeRuns: "", // the same as text, empty if there are none
   zone: 1,
+  biome: null, // the one being painted instead of the zone
   tool: "brush",
   size: 800, // of the brush, in km
   view: { zoom: 1, x: 0, y: 0 }, // part of the map in sight: its top left corner, from 0 to 1
@@ -46,6 +65,7 @@ const sketchPaper = sketchCanvas.getContext("2d");
 const sketchImage = sketchPaper.createImageData(SKETCH_W, SKETCH_H);
 const sketchPixels = new Uint32Array(sketchImage.data.buffer);
 const zoneInks = new Uint32Array(new Uint8Array(ZONES.flatMap((z) => [...z.color, 255])).buffer);
+const biomeInks = new Uint32Array(new Uint8Array(BIOMES.flatMap((b) => [...(b.color ?? [0, 0, 0]), 255])).buffer);
 const sketchSize = document.getElementById("sketchSize");
 const sketchFreedom = document.getElementById("sketchFreedom");
 const sketchZoom = document.getElementById("sketchZoom");
@@ -53,24 +73,30 @@ const sketchZoom = document.getElementById("sketchZoom");
 const sketchIsOpen = () => !sketchModal.classList.contains("hidden");
 
 // ---------------- The drawing as text ----------------
-function encodeZones(zones) {
+const holdsBiomes = (zone) => zone >= 1 && zone <= 3; // neither the ocean nor a trench
+
+function encodeZones(zones, kinds = ZONES) {
   let runs = "";
   for (let k = 0; k < zones.length; ) {
     const start = k;
     while (k < zones.length && zones[k] === zones[start]) k++;
-    runs += ZONES[zones[start]].letter + (k - start);
+    runs += kinds[zones[start]].letter + (k - start);
   }
   return runs;
 }
 
+const encodeBiomes = (biomes) => (biomes.some((b) => b) ? encodeZones(biomes, BIOMES) : "");
+// None if they are missing or damaged
+const decodeBiomes = (runs) => (runs && decodeZones(runs, BIOMES)) || new Uint8Array(SKETCH_W * SKETCH_H);
+
 // Null if it is not a drawing. Those of another size, as older ones are, are brought to ours.
-function decodeZones(runs) {
+function decodeZones(runs, kinds = ZONES) {
   const text = String(runs);
   const found = [];
   const ends = [];
   let end = 0;
   for (let k = 0; k < text.length; ) {
-    const zone = ZONES.findIndex((z) => z.letter === text[k]);
+    const zone = kinds.findIndex((z) => z.letter === text[k]);
     const from = ++k;
     while (text.charCodeAt(k) < 58) k++;
     end += parseInt(text.slice(from, k), 10);
@@ -92,7 +118,8 @@ function decodeZones(runs) {
 }
 
 // Tells drawings apart without keeping them twice.
-function markOf(runs) {
+function markOf({ runs: zones, biomes }) {
+  const runs = zones + (biomes ?? "");
   let h = 0x811c9dc5;
   for (let k = 0; k < runs.length; k++) h = Math.imul(h ^ runs.charCodeAt(k), 0x01000193);
   return `${runs.length}-${h >>> 0}`;
@@ -101,14 +128,19 @@ function markOf(runs) {
 // ---------------- Paper ----------------
 const wrapColumn = (x) => ((x % SKETCH_W) + SKETCH_W) % SKETCH_W;
 
-// Repaints a part of the map, which may stick out of its left & right edges.
+// Repaints a part of the map: biomes are stripes, between which the zones stay in sight. The part may stick
+// out of the left & right edges.
 function showZones(left = 0, top = 0, right = SKETCH_W, bottom = SKETCH_H) {
   const from = right - left < SKETCH_W ? wrapColumn(left) : 0;
   const to = from + Math.min(SKETCH_W, right - left);
   for (const [start, end] of [[from, Math.min(SKETCH_W, to)], [0, to - SKETCH_W]]) {
     if (end <= start || bottom <= top) continue;
     for (let row = top * SKETCH_W; row < bottom * SKETCH_W; row += SKETCH_W) {
-      for (let k = row + start; k < row + end; k++) sketchPixels[k] = zoneInks[sketch.zones[k]];
+      for (let k = row + start; k < row + end; k++) {
+        const [zone, biome] = [sketch.zones[k], sketch.biomes[k]];
+        const striped = biome && (k + row / SKETCH_W) % 32 < 20 && holdsBiomes(zone);
+        sketchPixels[k] = striped ? biomeInks[biome] : zoneInks[zone];
+      }
     }
     sketchPaper.putImageData(sketchImage, 0, 0, start, top, end - start, bottom - top);
   }
@@ -125,6 +157,12 @@ function discHalfWidth(y, centerY, radius) {
 
 const brushRadius = () => sketch.size / 2 / (state.params ? state.params.planet.radius_km : 6371);
 
+// Paints a run of pixels. The sea has no biome.
+function paintRun(from, to) {
+  if (sketch.biome === null) sketch.zones.fill(sketch.zone, from, to);
+  else for (let k = from; k < to; k++) if (holdsBiomes(sketch.zones[k])) sketch.biomes[k] = sketch.biome;
+}
+
 // Returns the part of the map it touches: left, top, right, bottom.
 function stamp(x, y, radius) {
   const reach = (radius / Math.PI) * SKETCH_H;
@@ -132,7 +170,8 @@ function stamp(x, y, radius) {
   const to = Math.min(SKETCH_H, Math.ceil(y + reach) + 1);
   // Smaller than a pixel, it still leaves a mark.
   let [left, right] = [Math.floor(x), Math.floor(x) + 1];
-  sketch.zones[Math.floor(y) * SKETCH_W + wrapColumn(left)] = sketch.zone;
+  const middle = Math.floor(y) * SKETCH_W + wrapColumn(left);
+  paintRun(middle, middle + 1);
   for (let row = from; row < to; row++) {
     const half = discHalfWidth(row + 0.5, y, radius);
     const start = Math.ceil(x - half - 0.5);
@@ -140,8 +179,8 @@ function stamp(x, y, radius) {
     if (half < 0 || count <= 0) continue;
     const first = row * SKETCH_W;
     const end = wrapColumn(start) + count;
-    sketch.zones.fill(sketch.zone, first + wrapColumn(start), first + Math.min(SKETCH_W, end));
-    if (end > SKETCH_W) sketch.zones.fill(sketch.zone, first, first + end - SKETCH_W);
+    paintRun(first + wrapColumn(start), first + Math.min(SKETCH_W, end));
+    if (end > SKETCH_W) paintRun(first, first + end - SKETCH_W);
     left = Math.min(left, start);
     right = Math.max(right, start + count);
   }
@@ -181,7 +220,9 @@ function fillLasso(points) {
   const { data, width, height } = mask.getImageData(0, 0, right - left, bottom - top);
   // What sticks out on one side comes back on the other.
   for (let k = 0; k < width * height; k++) {
-    if (data[4 * k + 3] > 127) sketch.zones[(top + Math.floor(k / width)) * SKETCH_W + wrapColumn(left + (k % width))] = sketch.zone;
+    if (data[4 * k + 3] <= 127) continue;
+    const at = (top + Math.floor(k / width)) * SKETCH_W + wrapColumn(left + (k % width));
+    paintRun(at, at + 1);
   }
   showZones(left, top, right, bottom);
 }
@@ -315,7 +356,7 @@ function drawSketchOverlay() {
     const points = sketch.stroke.lasso;
     ctx.beginPath();
     for (const shift of [-SKETCH_W, 0, SKETCH_W]) lassoPath(ctx, points, shift);
-    ctx.fillStyle = `rgba(${ZONES[sketch.zone].color.join(",")},0.45)`;
+    ctx.fillStyle = `rgba(${((sketch.biome === null ? ZONES[sketch.zone] : BIOMES[sketch.biome]).color ?? [255, 255, 255]).join(",")},0.45)`;
     ctx.fill();
     outline((shift) => lassoPath(ctx, points, shift));
   } else if (sketch.cursor && sketch.tool === "brush" && !sketchRuler.on && !sketch.hand && !sketch.stroke?.pan) {
@@ -351,7 +392,12 @@ function refreshSketchOverlay() {
 // ---------------- State of the controls ----------------
 function refreshSketchControls() {
   for (const b of document.querySelectorAll("[data-zone]")) {
-    const on = ZONES[sketch.zone].letter === b.dataset.zone;
+    const on = sketch.biome === null && ZONES[sketch.zone].letter === b.dataset.zone;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", on);
+  }
+  for (const b of document.querySelectorAll("[data-biome]")) {
+    const on = sketch.biome === Number(b.dataset.biome);
     b.classList.toggle("active", on);
     b.setAttribute("aria-pressed", on);
   }
@@ -377,7 +423,7 @@ function refreshSketchControls() {
 
 function saveDraft() {
   clearTimeout(sketch.saveTimer);
-  const draft = { size: sketch.size, freedom: sketch.freedom, world: sketch.world, runs: sketch.runs };
+  const draft = { size: sketch.size, freedom: sketch.freedom, world: sketch.world, runs: sketch.runs, biomes: sketch.biomeRuns };
   try { localStorage.setItem(SKETCH_KEY, JSON.stringify(draft)); } catch { /* private browsing, or no room left */ }
 }
 
@@ -391,16 +437,18 @@ function sketchChanged() {
 // ---------------- Changes that can be undone ----------------
 // Makes one step of what has changed since the last one.
 function remember() {
-  const runs = encodeZones(sketch.zones);
-  if (runs === sketch.runs) return;
-  sketch.undo.push(sketch.runs);
+  // Those that the sea has covered are gone.
+  for (let k = 0; k < sketch.biomes.length; k++) if (sketch.biomes[k] && !holdsBiomes(sketch.zones[k])) sketch.biomes[k] = 0;
+  const [runs, biomes] = [encodeZones(sketch.zones), encodeBiomes(sketch.biomes)];
+  if (runs === sketch.runs && biomes === sketch.biomeRuns) return;
+  sketch.undo.push([sketch.runs, sketch.biomeRuns]);
   if (sketch.undo.length > MAX_UNDO) sketch.undo.shift();
   sketch.redo = [];
-  sketch.runs = runs;
+  [sketch.runs, sketch.biomeRuns] = [runs, biomes];
 }
 
-function replaceZones(zones) {
-  sketch.zones = zones;
+function replaceZones(zones, biomes = sketch.biomes) {
+  [sketch.zones, sketch.biomes] = [zones, biomes];
   remember();
   showZones();
   sketchChanged();
@@ -408,9 +456,9 @@ function replaceZones(zones) {
 
 function stepBack(from, to) {
   if (sketch.stroke || !from.length) return;
-  to.push(sketch.runs);
-  sketch.runs = from.pop();
-  sketch.zones = decodeZones(sketch.runs);
+  to.push([sketch.runs, sketch.biomeRuns]);
+  [sketch.runs, sketch.biomeRuns] = from.pop();
+  [sketch.zones, sketch.biomes] = [decodeZones(sketch.runs), decodeBiomes(sketch.biomeRuns)];
   showZones();
   sketchChanged();
 }
@@ -487,8 +535,8 @@ function loadDraft() {
   try { draft = JSON.parse(localStorage.getItem(SKETCH_KEY)); } catch { /* private browsing, or damaged */ }
   const zones = draft && decodeZones(draft.runs);
   if (!zones) return;
-  sketch.zones = zones;
-  sketch.runs = encodeZones(zones);
+  [sketch.zones, sketch.biomes] = [zones, decodeBiomes(draft.biomes)];
+  [sketch.runs, sketch.biomeRuns] = [encodeZones(zones), encodeBiomes(sketch.biomes)];
   if (draft.size >= MIN_BRUSH_KM && draft.size <= MAX_BRUSH_KM) sketch.size = draft.size;
   if (draft.freedom >= 0 && draft.freedom <= 1) sketch.freedom = draft.freedom;
   sketch.world = String(draft.world ?? "");
@@ -498,14 +546,14 @@ function openSketch() {
   loadDraft();
   // A draft goes before the sketch of the world it comes from, but not before that of another world.
   const drawn = state.params?.sketch;
-  const zones = drawn && markOf(drawn.runs) !== sketch.world && decodeZones(drawn.runs);
+  const zones = drawn && markOf(drawn) !== sketch.world && decodeZones(drawn.runs);
   sketchModal.classList.remove("hidden");
   state.keysDown.clear();
   sketchModal.querySelector(".modal-dialog").focus();
   if (zones) {
     sketch.freedom = drawn.freedom;
-    sketch.world = markOf(drawn.runs);
-    replaceZones(zones);
+    sketch.world = markOf(drawn);
+    replaceZones(zones, decodeBiomes(drawn.biomes));
   } else {
     showZones();
     refreshSketchControls();
@@ -565,10 +613,26 @@ for (const b of document.querySelectorAll("[data-zone]")) {
   b.querySelector("i").style.background = `rgb(${ZONES[zone].color.join(",")})`;
   b.addEventListener("click", () => {
     sketch.zone = zone;
+    sketch.biome = null;
     if (sketch.tool === "ref") sketch.tool = "brush"; // a color is chosen to paint, not to move the image
     refreshSketchControls();
   });
 }
+BIOMES.forEach(({ color, name = "Au climat", hint }, biome) => {
+  const b = document.createElement("button");
+  b.className = "swatch";
+  b.dataset.biome = biome;
+  b.title = biome ? `${hint}. Se peint sur les terres, les montagnes et les archipels : sans effet sur l'océan` : "Gomme des biomes : ici, le climat décidera";
+  if (color) b.append(document.createElement("i"));
+  if (color) b.firstChild.style.background = `rgb(${color.join(",")})`;
+  b.append(name);
+  b.addEventListener("click", () => {
+    sketch.biome = biome;
+    if (sketch.tool === "ref") sketch.tool = "brush";
+    refreshSketchControls();
+  });
+  document.getElementById("sketchBiomes").append(b);
+});
 for (const b of document.querySelectorAll("[data-tool]")) {
   b.addEventListener("click", () => {
     sketch.tool = b.dataset.tool;
@@ -586,18 +650,19 @@ sketchFreedom.addEventListener("input", () => {
 });
 document.getElementById("btnSketchUndo").addEventListener("click", undoSketch);
 document.getElementById("btnSketchRedo").addEventListener("click", redoSketch);
-document.getElementById("btnSketchClear").addEventListener("click", () => replaceZones(new Uint8Array(SKETCH_W * SKETCH_H)));
+document.getElementById("btnSketchClear").addEventListener("click", () => replaceZones(new Uint8Array(SKETCH_W * SKETCH_H), decodeBiomes("")));
 
 document.getElementById("btnSketchWorld").addEventListener("click", async (e) => {
   const button = e.currentTarget;
   button.disabled = true;
   try {
     const res = await fetch("/api/sketch");
-    const zones = res.ok && decodeZones((await res.json()).runs);
+    const drawn = res.ok ? await res.json() : null;
+    const zones = drawn && decodeZones(drawn.runs);
     if (!zones) throw new Error(`erreur ${res.status}`);
     // This world already has its bays & capes.
     sketch.freedom = 0.1;
-    replaceZones(zones);
+    replaceZones(zones, decodeBiomes(drawn.biomes));
   } catch (error) {
     alert(`Impossible de reprendre le monde actuel :\n\n${error.message}`);
   } finally {
@@ -703,9 +768,10 @@ document.getElementById("btnSketchTrace").addEventListener("click", async (e) =>
 document.getElementById("btnSketchGenerate").addEventListener("click", async () => {
   const before = state.params;
   if (!dropEdits()) return;
-  const { runs } = sketch;
+  const { runs, biomeRuns } = sketch;
   const params = structuredClone(state.params);
   params.sketch = { width: SKETCH_W, height: SKETCH_H, freedom: sketch.freedom, runs };
+  if (biomeRuns) params.sketch.biomes = biomeRuns;
   const world = sketch.world;
   closeSketch();
   clearTimeout(state.debounceTimer);
@@ -717,7 +783,7 @@ document.getElementById("btnSketchGenerate").addEventListener("click", async () 
     done = await setGeologicalTime(0, true);
   } finally {
     // Marked before its world is there, a drawing would give way to that of the world before.
-    if (done) sketch.world = markOf(runs);
+    if (done) sketch.world = markOf(params.sketch);
     else if (state.params === params) {
       sketch.world = world;
       state.params = before;

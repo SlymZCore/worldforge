@@ -10,17 +10,17 @@
 //! Distances are in km on a planet of the size of the Earth: a sketch covers the planet, whatever its radius.
 
 use crate::archipelago::Isle;
-use crate::refine::BROAD_RAD;
+use crate::refine::{eight, wide_mesh, Finer, BROAD_RAD};
 use crate::tectonics::smooth_field;
 use crate::volcanism::walk;
 use crate::{archipelago, continents, WorldSnapshot};
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::BTreeMap;
 use world_core::math::{lerp, smoothstep, Vec3};
 use world_core::noise::Noise3D;
 use world_core::sketch::{Sketch, Zone};
-use world_core::{BoundaryType, SphereMesh, WorldSeed};
+use world_core::{Biome, BoundaryType, SphereMesh, WorldSeed};
 
 pub(crate) const EARTH_KM: f32 = 6371.0;
 /// Further than any point of the planet.
@@ -55,6 +55,10 @@ const WIDE_KM: f32 = 300.0;
 /// Continents smaller than this share of the planet hold in one plate, unless mountains were drawn inside.
 const WHOLE: f32 = 0.25;
 
+/// Where the noises that bend strokes are read, along each axis, and how far those of chains of mountains stray.
+const BENDS: [Vec3; 3] = [Vec3::new(1.7, 8.2, 3.3), Vec3::new(6.1, 2.4, 9.6), Vec3::new(4.9, 5.8, 0.7)];
+const FOLDS_KM: f32 = 480.0;
+
 /// How a sketch is read: strokes waver, coasts are frayed.
 struct Hand<'a> {
     sketch: &'a Sketch,
@@ -85,20 +89,69 @@ impl<'a> Hand<'a> {
         }
     }
 
+    /// Where a point is on the sketch.
+    fn bent(&self, p: Vec3) -> Vec3 {
+        p + Self::shift(&self.warp, p, 4, 4.5, self.bend_km)
+    }
+
+    fn shift(noise: &Noise3D, p: Vec3, octaves: u32, frequency: f32, km: f32) -> Vec3 {
+        let [x, y, z] = noise.fbm_bands(BENDS.map(|o| (p + o, octaves, frequency, 2.1, 0.5)), f32::INFINITY);
+        Vec3::new(x, y, z) * (km / EARTH_KM)
+    }
+
     /// Zone of a point. Strokes waver a little, chains of mountains more than the others.
     fn zone(&self, p: Vec3) -> Zone {
-        let shift = |noise: &Noise3D, octaves: u32, frequency: f32, km: f32| {
-            let bend = |o: Vec3| noise.fbm(p + o, octaves, frequency, 2.1, 0.5);
-            Vec3::new(bend(Vec3::new(1.7, 8.2, 3.3)), bend(Vec3::new(6.1, 2.4, 9.6)), bend(Vec3::new(4.9, 5.8, 0.7))) * (km / EARTH_KM)
-        };
-        let q = p + shift(&self.warp, 4, 4.5, self.bend_km);
+        let q = self.bent(p);
         match self.sketch.zone_at(q.normalize()) {
-            Zone::Land | Zone::Mountains => match self.sketch.zone_at((q + shift(&self.folds, 3, 11.0, 480.0)).normalize()) {
+            Zone::Land | Zone::Mountains => match self.sketch.zone_at((q + Self::shift(&self.folds, p, 3, 11.0, FOLDS_KM)).normalize()) {
                 Zone::Mountains => Zone::Mountains,
                 _ => Zone::Land,
             },
             other => other,
         }
+    }
+
+    /// Zone of each cell of the finest mesh. In the middle of a sea, that of one point is enough for all those around.
+    fn fine_zones(&self, finer: &Finer) -> Vec<Zone> {
+        /// Steepest slope of the noise, a little over what the gradients of its lattice make of it at most: 3.75
+        const STEEPEST: f32 = 4.0;
+        let bend = 3.0f32.sqrt() * self.bend_km / EARTH_KM;
+        let waves = 4.5 * (1.0 + 1.05 + 1.05 * 1.05 + 1.05 * 1.05 * 1.05) / 1.875; // see `bent`
+        let reach = 1.1 * finer.far * (1.0 + STEEPEST * bend * waves) / (1.0 - bend);
+        let alone = |&p: &Vec3| self.sketch.zone_around(self.bent(p).normalize(), reach).filter(|zone| !matches!(zone, Zone::Land | Zone::Mountains));
+        let alone: Vec<Option<Zone>> = wide_mesh().positions.par_iter().map(alone).collect();
+        let (mut zones, positions) = (vec![Zone::Sea; finer.near.len()], &finer.mesh.positions);
+        // As `zone`, eight cells at a time
+        const LOT: usize = 4096;
+        zones.par_chunks_mut(LOT).enumerate().for_each(|(lot, zones)| {
+            let first = lot * LOT;
+            let mut left: Vec<(usize, Vec3)> = Vec::new();
+            for (k, zone) in zones.iter_mut().enumerate() {
+                match alone[finer.near[first + k] as usize] {
+                    Some(own) => *zone = own,
+                    None => left.push((k, positions[first + k])),
+                }
+            }
+            let shift = |noise, octaves, frequency, km: f32, left: &mut Vec<(usize, Vec3)>| {
+                let mut bend = Noise3D::trio(noise, BENDS, octaves, frequency, 2.1, 0.5, f32::INFINITY);
+                for cells in left.chunks_mut(8) {
+                    let [x, y, z] = bend(&eight(|k| positions[first + cells[k.min(cells.len() - 1)].0]));
+                    for (k, (_, q)) in cells.iter_mut().enumerate() {
+                        *q = *q + Vec3::new(x[k], y[k], z[k]) * (km / EARTH_KM);
+                    }
+                }
+            };
+            shift(&self.warp, 4, 4.5, self.bend_km, &mut left);
+            left.retain(|&(k, q)| {
+                zones[k] = self.sketch.zone_at(q.normalize());
+                matches!(zones[k], Zone::Land | Zone::Mountains)
+            });
+            shift(&self.folds, 3, 11.0, FOLDS_KM, &mut left);
+            for (k, q) in left {
+                zones[k] = if self.sketch.zone_at(q.normalize()) == Zone::Mountains { Zone::Mountains } else { Zone::Land };
+            }
+        });
+        zones
     }
 
     /// Which cells of a mesh are land, given the strokes of land & of water: gulfs, bays & capes, and islands off the
@@ -111,7 +164,8 @@ impl<'a> Hand<'a> {
             .into_par_iter()
             .map(|i| {
                 let p = mesh.positions[i];
-                let moved = self.gulfs_km * fray.fbm(p + Vec3::new(7.7, 3.1, 5.9), 3, 4.6, 2.05, 0.5) + self.bays_km * fray.fbm(p, 4, 12.0, 2.05, 0.56);
+                let [gulfs, bays] = fray.fbm_bands([(p + Vec3::new(7.7, 3.1, 5.9), 3, 4.6, 2.05, 0.5), (p, 4, 12.0, 2.05, 0.56)], f32::INFINITY);
+                let moved = self.gulfs_km * gulfs + self.bays_km * bays;
                 // Nor does an island grow out of proportion: at sea, both distances tell how wide the closest land is.
                 let wide_km = ground.axis_km[i] - ground.inner_km[i].abs();
                 ground.inner_km[i] + moved.clamp(-room_km(ground, i), room_km(water, i).min(self.growth * wide_km.max(0.0))) > 0.0
@@ -157,7 +211,8 @@ impl Drawing {
         let (fray, folds) = (&hand.fray, &hand.folds);
         let zones: Vec<Zone> = mesh.positions.par_iter().map(|&p| hand.zone(p)).collect();
         let drawn = |i: usize| matches!(zones[i], Zone::Land | Zone::Mountains);
-        let (ground, water) = (Stroke::of(mesh, drawn), Stroke::of(mesh, |i| !drawn(i)));
+        let painted_as = |zone: Zone| Stroke::of(mesh, |i| zones[i] == zone);
+        let ((ground, water), (range, gash)) = rayon::join(|| Stroke::both(mesh, drawn), || rayon::join(|| painted_as(Zone::Mountains), || painted_as(Zone::Trench)));
         let mut land = hand.land(mesh, &ground, &water);
         let archipelago = |i: usize| zones[i] == Zone::Islands;
         let painted = patches(mesh, archipelago);
@@ -170,11 +225,16 @@ impl Drawing {
         } else {
             (archipelago::lay(mesh, seed, &painted, &ground.inner_km, &mut land), vec![-FAR_KM; n])
         };
-        let mut shore_km = signed_km(mesh, |i| land[i]);
         let crests: Vec<(usize, Vec3)> = arcs.iter().flatten().copied().collect();
-        let (arc_km, crest_of) = spread(mesh, &crests.iter().map(|&(i, _)| (i, 0.0)).collect::<Vec<_>>(), |_, _| 1.0);
+        let shores: Vec<(usize, f32)> = (0..n).filter(|&i| land[i] && mesh.neighbors_of(i).iter().any(|&nb| !land[nb as usize])).map(|i| (i, 0.0)).collect();
+        let (mut shore_km, ((arc_km, crest_of), (_, shore_of))) = rayon::join(
+            || signed_km(mesh, |i| land[i]),
+            || rayon::join(
+                || spread(mesh, &crests.iter().map(|&(i, _)| (i, 0.0)).collect::<Vec<_>>(), |_, _| 1.0),
+                || spread(mesh, &shores, |_, _| 1.0),
+            ),
+        );
 
-        let range = Stroke::of(mesh, |i| zones[i] == Zone::Mountains);
         // Channels & narrow seas are no ocean either.
         let wide: Vec<(usize, f32)> = (0..n).filter(|&i| shore_km[i] < -WIDE_KM).map(|i| (i, 0.0)).collect();
         let (wide_km, _) = spread(mesh, &wide, |_, _| 1.0);
@@ -206,10 +266,7 @@ impl Drawing {
                 (mesh.positions[i] - from).dot(mesh.positions[c] - from) > 0.0
             })
         };
-        let shores: Vec<(usize, f32)> = (0..n).filter(|&i| land[i] && mesh.neighbors_of(i).iter().any(|&nb| !land[nb as usize])).map(|i| (i, 0.0)).collect();
-        let (_, shore_of) = spread(mesh, &shores, |_, _| 1.0);
         // A trench drawn off such a coast is the one where the sea floor sinks.
-        let gash = Stroke::of(mesh, |i| zones[i] == Zone::Trench);
         let mut bottom: Vec<(usize, f32)> = Vec::new();
         for patch in patches(mesh, |i| zones[i] == Zone::Trench) {
             if 2 * patch.iter().filter(|&&i| front_km[i] < OFFSHORE_KM.0).count() > patch.len() {
@@ -256,9 +313,7 @@ impl Drawing {
                 }
             })
             .collect();
-        let mut sorted = depth.clone();
-        sorted.sort_unstable_by(|a, b| b.total_cmp(a));
-        let edge = sorted[((share * n as f32) as usize).min(n - 1)];
+        let edge = *depth.clone().select_nth_unstable_by(((share * n as f32) as usize).min(n - 1), |a, b| b.total_cmp(a)).1;
         let mut crust: Vec<bool> = depth.iter().map(|&d| d > edge.max(-1500.0)).collect();
         // No scraps of ocean floor inside continents.
         for i in continents::small_patches(mesh, |i| crust[i] as u16, continents::POCKET) {
@@ -492,12 +547,16 @@ pub fn isles(mesh: &SphereMesh, seed: WorldSeed, sketch: &Sketch) -> Vec<Isle> {
     archipelago::plan(mesh, seed, &painted, &ground.inner_km).0
 }
 
-/// `Drawing::shore_km` on a finer mesh, as precise as the sketch, and the island of each cell, see `archipelago::isle_of`.
-pub fn fine_shore(mesh: &SphereMesh, seed: WorldSeed, sketch: &Sketch, isles: &[Isle]) -> (Vec<f32>, Vec<u32>) {
+/// Zone of each cell of the finest mesh.
+pub fn fine_zones(finer: &Finer, seed: WorldSeed, sketch: &Sketch) -> Vec<Zone> {
+    Hand::new(seed, sketch, true).fine_zones(finer)
+}
+
+/// `Drawing::shore_km` on the finest mesh, whose `zones` are known, as precise as the sketch, and the island of each cell, see `archipelago::isle_of`.
+pub fn fine_shore(mesh: &SphereMesh, seed: WorldSeed, sketch: &Sketch, zones: Vec<Zone>, isles: &[Isle]) -> (Vec<f32>, Vec<u32>) {
     let hand = Hand::new(seed, sketch, true);
-    let zones: Vec<Zone> = mesh.positions.par_iter().map(|&p| hand.zone(p)).collect();
     let drawn = |i: usize| matches!(zones[i], Zone::Land | Zone::Mountains);
-    let (ground, water) = rayon::join(|| Stroke::of(mesh, drawn), || Stroke::of(mesh, |i| !drawn(i)));
+    let (ground, water) = Stroke::both(mesh, drawn);
     let mut land = hand.land(mesh, &ground, &water);
     let of = archipelago::isle_of(mesh, seed, isles, 0.0, |i| !land[i] && ground.inner_km[i] < -20.0);
     land.iter_mut().zip(&of).for_each(|(land, &of)| *land |= of != archipelago::NO_ISLE);
@@ -534,7 +593,7 @@ pub fn hold_coast(mesh: &SphereMesh, hills: &Noise3D, shore_km: &[f32], held_km:
     });
 }
 
-/// Sketch of an existing world, to start a drawing from.
+/// Sketch of an existing world, to start a drawing from, with the biomes that were painted for it.
 pub fn trace(world: &WorldSnapshot, width: usize, height: usize) -> Sketch {
     let (mesh, tec, h) = (&world.mesh, &world.tectonics, &world.elevation.elevation_m);
     // Coasts are as precise as cells are, but a chain is one stroke, valleys included.
@@ -561,10 +620,14 @@ pub fn trace(world: &WorldSnapshot, width: usize, height: usize) -> Sketch {
         })
         .collect();
     let hint = std::cell::Cell::new(0);
-    Sketch::draw(width, height, 0.0, |dir| {
+    let sketch = Sketch::draw(width, height, 0.0, |dir| {
         hint.set(mesh.nearest_cell_from(dir, hint.get()));
         zones[hint.get()]
-    })
+    });
+    match &world.params.sketch {
+        Some(drawn) if drawn.biomes().is_some() => sketch.painted(|dir| drawn.biome_at(dir).checked_sub(1).map(|k| Biome::PAINTED[k])),
+        _ => sketch,
+    }
 }
 
 impl Front {
@@ -671,6 +734,16 @@ impl Front {
     }
 }
 
+/// Runs both, which are long but the work of one thread each. Not on those of `rayon`: waiting for the end of a short loop,
+/// one of them could take this up in the meantime.
+pub fn at_once<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    std::thread::scope(|s| {
+        let a = s.spawn(a);
+        let b = b();
+        (a.join().unwrap(), b)
+    })
+}
+
 /// Painted strokes.
 struct Stroke {
     /// Distance to their edge, positive inside.
@@ -680,14 +753,25 @@ struct Stroke {
 }
 
 impl Stroke {
-    fn of(mesh: &SphereMesh, painted: impl Fn(usize) -> bool) -> Self {
-        let inner_km = signed_km(mesh, &painted);
+    fn of(mesh: &SphereMesh, painted: impl Fn(usize) -> bool + Sync) -> Self {
+        Self::inside(mesh, signed_km(mesh, painted))
+    }
+
+    /// Strokes of a zone & of all that lies around it.
+    fn both(mesh: &SphereMesh, painted: impl Fn(usize) -> bool + Sync) -> (Self, Self) {
+        let inner_km = signed_km(mesh, painted);
+        let outer_km = inner_km.par_iter().map(|d| -d).collect();
+        at_once(|| Self::inside(mesh, inner_km), || Self::inside(mesh, outer_km))
+    }
+
+    fn inside(mesh: &SphereMesh, inner_km: Vec<f32>) -> Self {
         let middle: Vec<(usize, f32)> = (0..mesh.cell_count())
-            .filter(|&i| painted(i) && mesh.neighbors_of(i).iter().all(|&nb| inner_km[nb as usize] <= inner_km[i] + 1.0))
+            .into_par_iter()
+            .filter(|&i| inner_km[i] > 0.0 && mesh.neighbors_of(i).iter().all(|&nb| inner_km[nb as usize] <= inner_km[i] + 1.0))
             .map(|i| (i, 0.0))
             .collect();
         let mut axis_km = away_km(mesh, &middle);
-        axis_km.iter_mut().for_each(|d| *d = d.min(FAR_KM));
+        axis_km.par_iter_mut().for_each(|d| *d = d.min(FAR_KM));
         Self { inner_km, axis_km }
     }
 
@@ -698,15 +782,25 @@ impl Stroke {
 }
 
 /// Distance of each cell to the edge of a zone, positive inside.
-fn signed_km(mesh: &SphereMesh, inside: impl Fn(usize) -> bool) -> Vec<f32> {
-    let inside: Vec<bool> = (0..mesh.cell_count()).map(inside).collect();
+fn signed_km(mesh: &SphereMesh, inside: impl Fn(usize) -> bool + Sync) -> Vec<f32> {
+    let inside: Vec<bool> = (0..mesh.cell_count()).into_par_iter().map(|i| inside(i)).collect();
     let half_cell = 0.5 * mesh.avg_edge_rad * EARTH_KM;
     let edge: Vec<(usize, f32)> = (0..inside.len())
+        .into_par_iter()
         .filter(|&i| mesh.neighbors_of(i).iter().any(|&nb| inside[nb as usize] != inside[i]))
         .map(|i| (i, half_cell))
         .collect();
-    let km = away_km(mesh, &edge);
-    km.iter().zip(&inside).map(|(d, &inside)| if inside { d.min(FAR_KM) } else { -d.min(FAR_KM) }).collect()
+    if mesh.avg_edge_rad >= BROAD_RAD {
+        let km = away_km(mesh, &edge);
+        return km.iter().zip(&inside).map(|(d, &inside)| if inside { d.min(FAR_KM) } else { -d.min(FAR_KM) }).collect();
+    }
+    // Nothing goes through the edge, which is as close to itself as can be: each side is on its own.
+    let side = |own: bool| {
+        let edge: Vec<(usize, f32)> = edge.iter().copied().filter(|&(i, _)| inside[i] == own).collect();
+        away_within(mesh, &edge, |i| inside[i] == own)
+    };
+    let (within, around) = at_once(|| side(true), || side(false));
+    within.par_iter().zip(&around).zip(&inside).map(|((within, around), &inside)| if inside { within.min(FAR_KM) } else { -around.min(FAR_KM) }).collect()
 }
 
 /// Distance of each cell to the closest of `starts`, each with one of its own.
@@ -714,28 +808,73 @@ fn away_km(mesh: &SphereMesh, starts: &[(usize, f32)]) -> Vec<f32> {
     if mesh.avg_edge_rad >= BROAD_RAD {
         return spread(mesh, starts, |_, _| 1.0).0;
     }
+    away_within(mesh, starts, |_| true)
+}
+
+/// The same on a mesh of 10 km, without leaving the cells where `open` holds. The others are at -infinity.
+fn away_within(mesh: &SphereMesh, starts: &[(usize, f32)], open: impl Fn(usize) -> bool + Sync) -> Vec<f32> {
     // On millions of cells, each one asks its neighbors which start they are close to: ten times faster, and in a
     // straight line.
-    let mut km = vec![f32::INFINITY; mesh.cell_count()];
-    let mut from = vec![0u32; mesh.cell_count()];
-    let mut queue = VecDeque::with_capacity(starts.len());
-    for (k, &(i, c)) in starts.iter().enumerate() {
-        (km[i], from[i]) = (c, k as u32);
-        queue.push_back(i as u32);
+    struct Cell {
+        at: Vec3,
+        km: f32,
+        from: u32,
     }
-    while let Some(i) = queue.pop_front() {
-        let k = from[i as usize];
-        let (start, own_km) = starts[k as usize];
-        for &nb in mesh.neighbors_of(i as usize) {
-            let j = nb as usize;
-            let c = own_km + (mesh.positions[start] - mesh.positions[j]).length() * EARTH_KM;
-            if c < km[j] - 0.01 {
-                (km[j], from[j]) = (c, k);
-                queue.push_back(nb);
+    let mut cells: Vec<Cell> = mesh.positions.par_iter().enumerate().map(|(i, &at)| Cell { at, km: if open(i) { f32::INFINITY } else { f32::NEG_INFINITY }, from: 0 }).collect();
+    let starts: Vec<(Vec3, f32, u32)> = starts.iter().map(|&(i, c)| (mesh.positions[i], c, i as u32)).collect();
+    for (k, &(_, c, i)) in starts.iter().enumerate() {
+        (cells[i as usize].km, cells[i as usize].from) = (c, k as u32);
+    }
+    let away = |k: u32, at: Vec3| {
+        let (start, own_km, _) = starts[k as usize];
+        own_km + (start - at).length() * EARTH_KM
+    };
+    // Cells to spread from, in the order in which they were reached. Most of the time goes into waiting for memory, which
+    // answers to many cells at once in loops as short as these: distances are worked out ahead, and again if the cell has
+    // changed in the meantime.
+    const AHEAD: usize = 256;
+    let mut queue: Vec<u32> = starts.iter().map(|s| s.2).collect();
+    let mut next = Vec::new();
+    while !queue.is_empty() {
+        for run in queue.chunks(AHEAD) {
+            let (mut froms, mut nbs, mut ways) = ([0u32; AHEAD], [[0u32; 6]; AHEAD], [[[0.0f32; 6]; 3]; AHEAD]);
+            for (&i, (from, nbs)) in run.iter().zip(froms.iter_mut().zip(&mut nbs)) {
+                *from = cells[i as usize].from;
+                // The cell itself in place of a sixth neighbor: nothing to change there
+                *nbs = [i; 6];
+                let around = mesh.neighbors_of(i as usize);
+                nbs[..around.len()].copy_from_slice(around);
+            }
+            for (from, (nbs, way)) in froms.iter().zip(nbs.iter().zip(&mut ways)).take(run.len()) {
+                let start = starts[*from as usize].0;
+                for (m, &nb) in nbs.iter().enumerate() {
+                    let d = start - cells[nb as usize].at;
+                    (way[0][m], way[1][m], way[2][m]) = (d.x, d.y, d.z);
+                }
+            }
+            let mut guess = [[0.0f32; 6]; AHEAD];
+            for (from, (guess, [x, y, z])) in froms.iter().zip(guess.iter_mut().zip(&ways)) {
+                let own_km = starts[*from as usize].1;
+                for m in 0..6 {
+                    guess[m] = own_km + Vec3::new(x[m], y[m], z[m]).length() * EARTH_KM;
+                }
+            }
+            for (&i, (guessed, (nbs, km))) in run.iter().zip(froms.iter().zip(nbs.iter().zip(&guess))) {
+                let k = cells[i as usize].from;
+                for (&nb, &km) in nbs.iter().zip(km) {
+                    let cell = &mut cells[nb as usize];
+                    let km = if k == *guessed { km } else { away(k, cell.at) };
+                    if km < cell.km - 0.01 {
+                        (cell.km, cell.from) = (km, k);
+                        next.push(nb);
+                    }
+                }
             }
         }
+        std::mem::swap(&mut queue, &mut next);
+        next.clear();
     }
-    km
+    cells.par_iter().map(|c| c.km).collect()
 }
 
 /// Cost to go from the closest of `starts`, each with a cost of its own, to every cell, and which one that is.
@@ -744,23 +883,42 @@ fn spread(mesh: &SphereMesh, starts: &[(usize, f32)], toll: impl Fn(usize, usize
     let key = |v: f32| (v * 256.0) as u64;
     let mut cost = vec![f32::INFINITY; mesh.cell_count()];
     let mut from = vec![0u32; mesh.cell_count()];
-    let mut heap = BinaryHeap::with_capacity(starts.len());
+    // Cells to spread from by their cost, the lowest first. All those of a shelf are sorted once it is the turn of the
+    // first one: a new one seldom comes back to the same shelf.
+    let wide = (key(0.5 * mesh.avg_edge_rad * EARTH_KM)).max(1);
+    let mut shelves: Vec<Vec<(u64, usize)>> = Vec::new();
+    let put = |shelves: &mut Vec<Vec<(u64, usize)>>, k: u64, i: usize| {
+        let at = (k / wide) as usize;
+        shelves.resize_with(shelves.len().max(at + 1), Vec::new);
+        shelves[at].push((k, i));
+    };
     for (k, &(i, c)) in starts.iter().enumerate() {
         (cost[i], from[i]) = (c, k as u32);
-        heap.push(Reverse((key(c), i)));
+        put(&mut shelves, key(c), i);
     }
-    while let Some(Reverse((k, i))) = heap.pop() {
-        if k > key(cost[i]) {
-            continue;
-        }
-        for &nb in mesh.neighbors_of(i) {
-            let j = nb as usize;
-            let c = cost[i] + (mesh.positions[i] - mesh.positions[j]).length() * EARTH_KM * toll(i, j);
-            if c < cost[j] {
-                (cost[j], from[j]) = (c, from[i]);
-                heap.push(Reverse((key(c), j)));
+    let mut shelf = 0;
+    while shelf < shelves.len() {
+        let mut ready = std::mem::take(&mut shelves[shelf]);
+        ready.sort_unstable_by(|a, b| b.cmp(a));
+        while let Some((k, i)) = ready.pop() {
+            if k > key(cost[i]) {
+                continue;
+            }
+            for &nb in mesh.neighbors_of(i) {
+                let j = nb as usize;
+                let c = cost[i] + (mesh.positions[i] - mesh.positions[j]).length() * EARTH_KM * toll(i, j);
+                if c < cost[j] {
+                    (cost[j], from[j]) = (c, from[i]);
+                    let new = (key(c), j);
+                    if new.0 / wide == shelf as u64 {
+                        ready.insert(ready.partition_point(|&old| old > new), new);
+                    } else {
+                        put(&mut shelves, new.0, new.1);
+                    }
+                }
             }
         }
+        shelf += 1;
     }
     (cost, from)
 }
@@ -833,6 +991,72 @@ mod tests {
             Zone::Trench
         } else {
             Zone::Sea
+        }
+    }
+
+    #[test]
+    fn seas_have_the_same_zones_when_seen_whole() {
+        let finer = crate::refine::fine_mesh();
+        for (seed, freedom) in [("a", 0.0), ("b", 0.3), ("c", 1.0)] {
+            let sketch = Sketch::draw(1024, 512, freedom, zone);
+            let hand = Hand::new(WorldSeed::from_str(seed), &sketch, true);
+            let zones = hand.fine_zones(finer);
+            let cells = finer.mesh.positions.par_iter().zip(&zones).skip(finer.mesh.cell_count() / 2);
+            assert!(cells.all(|(&p, &zone)| hand.zone(p) == zone), "freedom {freedom}");
+        }
+    }
+
+    /// Reading memory ahead & sorting cells by shelves change no distance, and no start that cells are close to.
+    #[test]
+    fn distances_are_those_of_plain_queues() {
+        let starts = |mesh: &SphereMesh, count: u64| -> Vec<(usize, f32)> {
+            let cells: std::collections::BTreeSet<usize> = (0..count).map(|k| (k * k * 7919 % mesh.cell_count() as u64) as usize).collect();
+            cells.into_iter().map(|i| (i, (i % 7) as f32 * 30.0)).collect()
+        };
+        let mesh = SphereMesh::generate(5).cut(world_core::sphere::FINE_CUTS);
+        let at = |i: usize| mesh.positions[i];
+        for start in [starts(&mesh, 3), starts(&mesh, 900)] {
+            let (mut km, mut from) = (vec![f32::INFINITY; mesh.cell_count()], vec![0; mesh.cell_count()]);
+            start.iter().enumerate().for_each(|(k, &(i, c))| (km[i], from[i]) = (c, k));
+            let mut queue: std::collections::VecDeque<usize> = start.iter().map(|s| s.0).collect();
+            while let Some(i) = queue.pop_front() {
+                let k = from[i];
+                for j in mesh.neighbors_of(i).iter().map(|&nb| nb as usize) {
+                    let c = start[k].1 + (at(start[k].0) - at(j)).length() * EARTH_KM;
+                    if c < km[j] - 0.01 {
+                        (km[j], from[j]) = (c, k);
+                        queue.push_back(j);
+                    }
+                }
+            }
+            assert!(away_km(&mesh, &start) == km);
+        }
+        let land = |i: usize| (at(i).x * 9.0).sin() + (at(i).y * 7.0).cos() + at(i).z > 0.8;
+        let edge: Vec<(usize, f32)> = (0..mesh.cell_count()).filter(|&i| mesh.neighbors_of(i).iter().any(|&nb| land(nb as usize) != land(i))).map(|i| (i, 0.5 * mesh.avg_edge_rad * EARTH_KM)).collect();
+        let whole = away_km(&mesh, &edge);
+        assert!(signed_km(&mesh, land).iter().enumerate().all(|(i, &d)| d == if land(i) { whole[i] } else { -whole[i] }));
+
+        let mesh = SphereMesh::generate(6);
+        let start = starts(&mesh, 60);
+        for least in [1.0f32, 0.01] {
+            let toll = |i: usize, j: usize| least * (1.0 + ((i ^ j) % 5) as f32);
+            let (mut cost, mut from) = (vec![f32::INFINITY; mesh.cell_count()], vec![0u32; mesh.cell_count()]);
+            let mut heap = std::collections::BinaryHeap::new();
+            let key = |c: f32, i: usize| Reverse(((c * 256.0) as u64, i));
+            for (&(i, c), k) in start.iter().zip(0..) {
+                (cost[i], from[i]) = (c, k);
+                heap.push(key(c, i));
+            }
+            while let Some(Reverse((k, i))) = heap.pop() {
+                for j in mesh.neighbors_of(i).iter().map(|&nb| nb as usize).filter(|_| k <= (cost[i] * 256.0) as u64).collect::<Vec<_>>() {
+                    let c = cost[i] + (mesh.positions[i] - mesh.positions[j]).length() * EARTH_KM * toll(i, j);
+                    if c < cost[j] {
+                        (cost[j], from[j]) = (c, from[i]);
+                        heap.push(key(c, j));
+                    }
+                }
+            }
+            assert!(spread(&mesh, &start, toll) == (cost, from), "{least}");
         }
     }
 

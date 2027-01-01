@@ -164,7 +164,7 @@ struct Cache {
 
 /// Eroded terrain of one world, computed on demand.
 pub struct Terrain {
-    pub volcanoes: Volcanoes,
+    pub volcanoes: Arc<Volcanoes>,
     cache: Mutex<Cache>,
     /// Rills by cell & spring, and what tells the ones of this world apart in `NEAR_RILLS`.
     rills: Mutex<HashMap<(u32, u16), Arc<Rills>>>,
@@ -261,11 +261,15 @@ fn cube_point(face: u8, u: f64, v: f64) -> [f64; 3] {
 
 impl Terrain {
     pub fn new(world: &WorldSnapshot) -> Self {
-        Self { volcanoes: Volcanoes::build(world), cache: Mutex::default(), rills: Mutex::default(), id: WORLDS.fetch_add(1, Ordering::Relaxed), table: RillTable::EMPTY, lender: std::sync::OnceLock::new() }
+        Self { volcanoes: Arc::new(Volcanoes::build(world)), cache: Mutex::default(), rills: Mutex::default(), id: WORLDS.fetch_add(1, Ordering::Relaxed), table: RillTable::EMPTY, lender: std::sync::OnceLock::new() }
     }
 
     pub fn bare(&self) -> Self {
-        Self { volcanoes: self.volcanoes.clone(), cache: Mutex::default(), rills: Mutex::default(), id: self.id, table: RillTable::EMPTY, lender: std::sync::OnceLock::new() }
+        self.bare_with(Arc::clone(&self.volcanoes))
+    }
+    /// The same for the card, where `volcanoes` are elsewhere.
+    pub(crate) fn bare_with(&self, volcanoes: Arc<Volcanoes>) -> Self {
+        Self { volcanoes, cache: Mutex::default(), rills: Mutex::default(), id: self.id, table: RillTable::EMPTY, lender: std::sync::OnceLock::new() }
     }
     /// The same relief for the same world with later changes made by hand, which it does not depend on until rivers
     /// follow them.

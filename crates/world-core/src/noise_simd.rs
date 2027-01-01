@@ -1,7 +1,6 @@
 //! AVX2 kernels of [`crate::noise::Noise3D`]: eight lattice lookups at a time.
 //!
-//! `sample8` returns exactly the same bits as the scalar code; the two others match it to
-//! rounding errors.
+//! `sample_grad` & `wave_sums` match the scalar code to rounding errors; all the others return exactly the same bits.
 
 use crate::math::Vec3;
 use crate::noise::PERM_LEN;
@@ -81,33 +80,191 @@ pub(crate) fn sample8_at(perm: &Perm, at: &[[f32; 8]; 3]) -> [f32; 8] {
 
 #[inline(always)]
 unsafe fn lattice8(perm: &Perm, x: __m256, y: __m256, z: __m256) -> [f32; 8] {
+    let ((x0, xf), (y0, yf), (z0, zf)) = (split(x), split(y), split(z));
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), blend(hashes(perm, [x0, y0, z0]), [xf, yf, zf]));
+    out
+}
+
+/// Lattice cell of each lane, modulo 256, and where it is there.
+#[inline(always)]
+unsafe fn split(v: __m256) -> (__m256i, __m256) {
+    let cell = _mm256_floor_ps(v);
+    (low_byte(_mm256_cvttps_epi32(cell)), _mm256_sub_ps(v, cell))
+}
+
+/// Hashes of the corners of lattice cells: at x & y, x & y + 1, x + 1 & y, then x + 1 & y + 1. That of the upper z is the
+/// second byte of each lane.
+#[inline(always)]
+unsafe fn hashes(perm: &Perm, [x0, y0, z0]: [__m256i; 3]) -> [__m256i; 4] {
+    let col = gather(perm, x0);
+    let a = gather(perm, _mm256_add_epi32(low_byte(col), y0));
+    let b = gather(perm, _mm256_add_epi32(second_byte(col), y0));
+    [low_byte(a), second_byte(a), low_byte(b), second_byte(b)].map(|v| gather(perm, _mm256_add_epi32(v, z0)))
+}
+
+/// Half the gradients of `grad` along each axis, by the low 4 bits of their hash: 0.5, -0.5 or 0, of which only the last byte
+/// is not 0.
+const P: i8 = 0x3F;
+const M: i8 = 0xBFu8 as i8;
+const SLOPES: [[i8; 16]; 3] = [
+    [P, M, P, M, P, M, P, M, 0, 0, 0, 0, P, 0, M, 0],
+    [P, P, M, M, 0, 0, 0, 0, P, M, P, M, P, M, P, M],
+    [0, 0, 0, 0, P, P, M, M, P, P, M, M, 0, P, 0, M],
+];
+
+/// Noise at `f` of the lower corner of cells, from the hashes of their corners.
+#[inline(always)]
+unsafe fn blend([aa, ab, ba, bb]: [__m256i; 4], [xf, yf, zf]: [__m256; 3]) -> __m256 {
+    let one = _mm256_set1_ps(1.0);
+    let (u, v, w) = (fade(xf), fade(yf), fade(zf));
+    let (x1, y1, z1) = (_mm256_sub_ps(xf, one), _mm256_sub_ps(yf, one), _mm256_sub_ps(zf, one));
+    let [sx, sy, sz] = SLOPES.each_ref().map(|t| _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr() as *const __m128i)));
+    // Half of `grad`: products with 0, 0.5 & -0.5 are exact, and add up as the two that it picks.
+    let half = |hash: __m256i, x: __m256, y: __m256, z: __m256| {
+        let slope = |t: __m256i, c: __m256| _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(t, hash)), c);
+        _mm256_add_ps(_mm256_add_ps(slope(sx, x), slope(sy, y)), slope(sz, z))
+    };
+    // Along z: the hash goes to the last byte, & the others make zeros.
+    let edge = |hashes: __m256i, x: __m256, y: __m256| {
+        let (hashes, zeros) = (_mm256_and_si256(hashes, _mm256_set1_epi32(0x0F0F)), _mm256_set1_epi32(0x0080_8080));
+        let (low, high) = (_mm256_or_si256(_mm256_slli_epi32::<24>(hashes), zeros), _mm256_or_si256(_mm256_slli_epi32::<16>(hashes), zeros));
+        (half(low, x, y, zf), half(high, x, y, z1))
+    };
+    let ((a0, a1), (b0, b1)) = (edge(aa, xf, yf), edge(ba, x1, yf));
+    let ((c0, c1), (d0, d1)) = (edge(ab, xf, y1), edge(bb, x1, y1));
+    let (nx00, nx10, nx01, nx11) = (lerp(a0, b0, u), lerp(c0, d0, u), lerp(a1, b1, u), lerp(c1, d1, u));
+    let sum = lerp(lerp(nx00, nx10, v), lerp(nx01, nx11, v), w);
+    _mm256_add_ps(sum, sum)
+}
+
+/// Whether all lanes of two vectors are the same.
+#[inline(always)]
+unsafe fn same(a: [__m256i; 3], b: [__m256i; 3]) -> bool {
+    let [x, y, z] = std::array::from_fn(|d| _mm256_xor_si256(a[d], b[d]));
+    let apart = _mm256_or_si256(_mm256_or_si256(x, y), z);
+    _mm256_testz_si256(apart, apart) == 1
+}
+
+/// Lattice cells of eight points & the hashes of their corners, kept from one call to the next.
+#[derive(Clone, Copy)]
+pub(crate) struct Cells([__m256i; 3], [__m256i; 4]);
+
+impl Cells {
+    pub(crate) fn new() -> Self {
+        // SAFETY: as in `sample8`. No cell has this number.
+        #[allow(unused_unsafe)]
+        unsafe { Self([_mm256_set1_epi32(-1); 3], [_mm256_setzero_si256(); 4]) }
+    }
+
+    /// Moves to the cells `at`, looking up only the corners of those that have changed if they are few.
+    #[inline(always)]
+    unsafe fn follow(&mut self, perm: &Perm, at: [__m256i; 3]) {
+        let [x, y, z] = std::array::from_fn(|d| _mm256_cmpeq_epi32(at[d], self.0[d]));
+        let same = _mm256_and_si256(_mm256_and_si256(x, y), z);
+        let mut left = !_mm256_movemask_ps(_mm256_castsi256_ps(same)) & 255;
+        if left == 0 {
+            return;
+        }
+        self.0 = at;
+        if left.count_ones() > 3 {
+            self.1 = hashes(perm, at);
+            return;
+        }
+        let cells: [[i32; 8]; 3] = std::mem::transmute(at);
+        let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        while left != 0 {
+            let k = left.trailing_zeros();
+            left &= left - 1;
+            let here = _mm256_cmpeq_epi32(lanes, _mm256_set1_epi32(k as i32));
+            for (to, hash) in self.1.iter_mut().zip(corners_of(perm, cells.map(|c| c[k as usize] as usize))) {
+                *to = _mm256_blendv_epi8(*to, _mm256_set1_epi32(hash), here);
+            }
+        }
+    }
+}
+
+/// `hashes` of a single cell.
+#[inline(always)]
+fn corners_of(perm: &Perm, [x, y, z]: [usize; 3]) -> [i32; 4] {
+    let (a, b) = (perm[x] as usize + y, perm[x + 1] as usize + y);
+    [a, a + 1, b, b + 1].map(|k| i32::from(u16::from_le_bytes([perm[perm[k] as usize + z], perm[perm[k] as usize + z + 1]])))
+}
+
+/// Sums over `octaves`, each a frequency & a height, of the noise at eight points shifted by each of `apart`. `cells` go
+/// from one call to the next, for points that hardly move.
+#[inline]
+pub(crate) fn sums8(perm: &Perm, p: &[[f32; 8]; 3], apart: &[Vec3; 3], octaves: &[(f32, f32)], cells: &mut [[Cells; 3]]) -> [[f32; 8]; 3] {
+    // SAFETY: as in `sample8`; `Cells` are as many `i32`.
     #[allow(unused_unsafe)]
     unsafe {
-        let one = _mm256_set1_ps(1.0);
-        let split = |v: __m256| {
-            let cell = _mm256_floor_ps(v);
-            (low_byte(_mm256_cvttps_epi32(cell)), _mm256_sub_ps(v, cell))
+        let p = p.each_ref().map(|c| _mm256_loadu_ps(c.as_ptr()));
+        let at = apart.map(|o| [(p[0], o.x), (p[1], o.y), (p[2], o.z)].map(|(p, o)| _mm256_add_ps(p, _mm256_set1_ps(o))));
+        let mut sums = [_mm256_setzero_ps(); 3];
+        for (&(freq, high), cells) in octaves.iter().zip(cells) {
+            for ((sum, at), cells) in sums.iter_mut().zip(&at).zip(cells) {
+                let [(x0, xf), (y0, yf), (z0, zf)] = at.map(|v| split(_mm256_mul_ps(v, _mm256_set1_ps(freq))));
+                cells.follow(perm, [x0, y0, z0]);
+                *sum = _mm256_add_ps(*sum, _mm256_mul_ps(blend(cells.1, [xf, yf, zf]), _mm256_set1_ps(high)));
+            }
+        }
+        sums.map(|sum| {
+            let mut out = [0.0f32; 8];
+            _mm256_storeu_ps(out.as_mut_ptr(), sum);
+            out
+        })
+    }
+}
+
+/// Noise of `frac` in the lattice cells `cell`, which points next to each other often share.
+#[inline(always)]
+unsafe fn near8(perm: &Perm, cell: [__m256i; 3], frac: [__m256; 3]) -> [f32; 8] {
+    let cell = cell.map(|c| low_byte(c));
+    let first = cell.map(|c| _mm256_broadcastd_epi32(_mm256_castsi256_si128(c)));
+    let corners = if same(cell, first) {
+        corners_of(perm, cell.map(|c| _mm_cvtsi128_si32(_mm256_castsi256_si128(c)) as usize)).map(|hash| _mm256_set1_epi32(hash))
+    } else {
+        hashes(perm, cell)
+    };
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), blend(corners, frac));
+    out
+}
+
+/// `noise.sample(p * freq)` at eight points close to each other.
+#[inline]
+pub(crate) fn sample8_near(perm: &Perm, p: &[[f32; 8]; 3], freq: f32) -> [f32; 8] {
+    // SAFETY: as in `sample8`.
+    #[allow(unused_unsafe)]
+    unsafe {
+        let [(x0, xf), (y0, yf), (z0, zf)] = p.each_ref().map(|c| split(_mm256_mul_ps(_mm256_loadu_ps(c.as_ptr()), _mm256_set1_ps(freq))));
+        near8(perm, [x0, y0, z0], [xf, yf, zf])
+    }
+}
+
+/// The same for positions in double precision, as `Noise3D::fbm_fine` looks at each, or if `SHARP` as `sample_sharp`.
+#[inline]
+pub(crate) fn fine8_near<const SHARP: bool>(perm: &Perm, p: &[[f64; 8]; 3], freq: f64) -> [f32; 8] {
+    // SAFETY: as in `sample8`.
+    #[allow(unused_unsafe)]
+    unsafe {
+        let axis = |c: &[f64; 8]| {
+            let at = [0, 4].map(|k| _mm256_mul_pd(_mm256_loadu_pd(c.as_ptr().add(k)), _mm256_set1_pd(freq)));
+            let narrow = |v: [__m256d; 2]| { let [a, b] = v.map(|v| _mm256_cvtpd_ps(v)); _mm256_set_m128(b, a) };
+            if SHARP {
+                let cell = at.map(|v| _mm256_floor_pd(v));
+                let [a, b] = cell.map(|v| _mm256_cvttpd_epi32(v));
+                (_mm256_set_m128i(b, a), narrow([_mm256_sub_pd(at[0], cell[0]), _mm256_sub_pd(at[1], cell[1])]))
+            } else {
+                // As in `noise::wrap`
+                split(narrow(at.map(|v| {
+                    let turns = _mm256_floor_pd(_mm256_mul_pd(v, _mm256_set1_pd(1.0 / 256.0)));
+                    _mm256_sub_pd(v, _mm256_mul_pd(turns, _mm256_set1_pd(256.0)))
+                })))
+            }
         };
-        let ((x0, xf), (y0, yf), (z0, zf)) = (split(x), split(y), split(z));
-        let (u, v, w) = (fade(xf), fade(yf), fade(zf));
-        let (x1, y1, z1) = (_mm256_sub_ps(xf, one), _mm256_sub_ps(yf, one), _mm256_sub_ps(zf, one));
-
-        let col = gather(perm, x0);
-        let a = gather(perm, _mm256_add_epi32(low_byte(col), y0));
-        let b = gather(perm, _mm256_add_epi32(second_byte(col), y0));
-        let aa = gather(perm, _mm256_add_epi32(low_byte(a), z0));
-        let ab = gather(perm, _mm256_add_epi32(second_byte(a), z0));
-        let ba = gather(perm, _mm256_add_epi32(low_byte(b), z0));
-        let bb = gather(perm, _mm256_add_epi32(second_byte(b), z0));
-        let above = |v: __m256i| _mm256_srli_epi32::<8>(v);
-
-        let nx00 = lerp(grad(aa, xf, yf, zf), grad(ba, x1, yf, zf), u);
-        let nx10 = lerp(grad(ab, xf, y1, zf), grad(bb, x1, y1, zf), u);
-        let nx01 = lerp(grad(above(aa), xf, yf, z1), grad(above(ba), x1, yf, z1), u);
-        let nx11 = lerp(grad(above(ab), xf, y1, z1), grad(above(bb), x1, y1, z1), u);
-        let mut out = [0.0f32; 8];
-        _mm256_storeu_ps(out.as_mut_ptr(), lerp(lerp(nx00, nx10, v), lerp(nx01, nx11, v), w));
-        out
+        let [(x0, xf), (y0, yf), (z0, zf)] = p.each_ref().map(axis);
+        near8(perm, [x0, y0, z0], [xf, yf, zf])
     }
 }
 

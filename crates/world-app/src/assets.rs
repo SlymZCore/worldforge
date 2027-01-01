@@ -14,6 +14,7 @@ static EMBEDDED: &[(&str, &[u8])] = embedded![
     "index.html",
     "style.css",
     "app.js",
+    "treegen.js",
     "trees.js",
     "materials.js",
     "geology.js",

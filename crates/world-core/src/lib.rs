@@ -1,4 +1,5 @@
 pub mod hand;
+pub mod lanes;
 pub mod math;
 pub mod noise;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]

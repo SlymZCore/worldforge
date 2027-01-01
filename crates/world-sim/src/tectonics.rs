@@ -2,6 +2,7 @@ use rayon::prelude::*;
 use crate::continents::{self, POCKET};
 use crate::drawing::{self, Drawing};
 use crate::pools;
+use crate::sweeps::sweep;
 use crate::volcanism::Plumes;
 use std::collections::VecDeque;
 use world_core::math::{lerp, smoothstep, Vec3};
@@ -155,38 +156,30 @@ impl TectonicSim {
         };
 
         // Primordial crust with varied cratonic basins, shields & ancient eroded highlands
-        let mut crust_thickness_km = Vec::with_capacity(n);
-        let mut crust_age_myr = Vec::with_capacity(n);
-        let mut paleo_relief_m = Vec::with_capacity(n);
-        let mut belt_dist_km = Vec::with_capacity(n);
-
-        for i in 0..n {
+        let crust = |i: usize| {
             let pid = plate_id[i] as usize;
             let p = mesh.positions[i];
             let is_c = is_continental[i];
 
             // Smooth structural fold phase for primordial ancient ranges
             let fold_seed_km = (craton_noise.fbm(p + Vec3::new(3.1, 6.4, 1.9), 2, 1.8, 2.0, 0.5) * 0.5 + 0.5) * 420.0;
-            belt_dist_km.push(fold_seed_km);
-
             if is_c {
                 // Realistic continental cratons: lowlands/basins + ancient eroded mountain belts (1200–2200 m)
                 let craton = craton_noise.fbm(p, 4, 2.8, 2.05, 0.52);
                 let old_belt = paleo_noise.ridged(p, 4, 3.6, 2.1, 0.52);
-                crust_thickness_km.push((33.0 + craton * 2.4 + (old_belt - 0.45) * 2.2).clamp(29.0, 38.0));
-                crust_age_myr.push((1600.0 + craton * 1800.0).clamp(300.0, 3200.0));
+                let thickness_km = (33.0 + craton * 2.4 + (old_belt - 0.45) * 2.2).clamp(29.0, 38.0);
+                let age = (1600.0 + craton * 1800.0).clamp(300.0, 3200.0);
                 // Ancient Appalachian/Ural-style eroded ranges along narrow cratonic sutures, low plains elsewhere
                 let ancient_chain = smoothstep(0.54, 0.88, old_belt) * 1950.0;
                 let rolling_hills = craton * 280.0;
-                paleo_relief_m.push((ancient_chain + rolling_hills).clamp(-220.0, 2200.0));
+                ((thickness_km, age), ((ancient_chain + rolling_hills).clamp(-220.0, 2200.0), fold_seed_km))
             } else {
                 let abyss = craton_noise.fbm(p, 3, 3.0, 2.0, 0.5);
                 let age = (plate_base_age[pid] + abyss * 35.0).clamp(15.0, 160.0);
-                crust_age_myr.push(age);
-                crust_thickness_km.push(6.4 + 2.0 * (age / 200.0).sqrt());
-                paleo_relief_m.push(abyss * 140.0);
+                ((6.4 + 2.0 * (age / 200.0).sqrt(), age), (abyss * 140.0, fold_seed_km))
             }
-        }
+        };
+        let ((crust_thickness_km, crust_age_myr), (paleo_relief_m, belt_dist_km)): ((Vec<f32>, Vec<f32>), (Vec<f32>, Vec<f32>)) = (0..n).into_par_iter().map(crust).unzip();
 
         let settled = if drawing.is_some() { SETTLED_STEPS } else { 0 };
         let mut sim = Self {
@@ -268,32 +261,44 @@ impl TectonicSim {
         };
         let hop_km = mesh.avg_edge_rad * params.planet.radius_km;
 
+        // Number of cells to the closest boundary of the same plate, and the cell of it that is the closest
         let mut dist = vec![u16::MAX; n];
+        let mut source = vec![0u32; n];
         let mut queue = VecDeque::with_capacity(boundary_cells.len() * 2);
-        let mut prop_type = btype;
-        let mut prop_stress = raw_stress;
-        let mut prop_shear = raw_shear;
-        let mut prop_sub = is_subducting;
-
         for &i in &boundary_cells {
-            dist[i] = 0;
+            (dist[i], source[i]) = (0, i as u32);
             queue.push_back(i);
         }
-
         while let Some(u) = queue.pop_front() {
-            let d = dist[u];
+            if dist[u] >= belt_hops {
+                break;
+            }
+            for &nb in mesh.neighbors_of(u) {
+                let v = nb as usize;
+                if dist[v] == u16::MAX && self.plate_id[v] == self.plate_id[u] {
+                    (dist[v], source[v]) = (dist[u] + 1, source[u]);
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        let (step_index, settled) = (self.step_index, self.settled);
+        let cells = (&mut self.belt_dist_km, &mut self.orogeny_lift_m, &mut self.crust_thickness_km, &mut self.crust_age_myr, &mut self.paleo_relief_m, &mut self.is_continental, &mut self.continentality);
+        let reached = cells.into_par_iter().enumerate().filter(|&(u, _)| dist[u] != u16::MAX);
+        reached.for_each(|(u, (belt_dist_km, orogeny_lift_m, crust_thickness_km, crust_age_myr, paleo_relief_m, is_continental, continentality))| {
+            let (d, i) = (dist[u], source[u] as usize);
             // Normalize convergence magnitude so real active boundaries always build genuine mountain belts
-            let mag = (prop_stress[u].abs() * 1.85).clamp(0.25, 1.65);
-            let sh = prop_shear[u];
-            let bt = prop_type[u];
-            let sub = prop_sub[u];
+            let mag = (raw_stress[i].abs() * 1.85).clamp(0.25, 1.65);
+            let sh = raw_shear[i];
+            let bt = btype[i];
+            let sub = is_subducting[i];
             let df = d as f32;
             let max_f = belt_hops as f32;
             let norm_d = (df / max_f).clamp(0.0, 1.0);
 
             // Multi-ridge folding wave modulated along-strike so collisions build natural folded ranges!
             let p = mesh.positions[u];
-            let fold = fold_noise.ridged(p + Vec3::new(self.step_index as f32 * 0.03, 1.7, 3.1), 4, 8.5, 2.05, 0.54);
+            let fold = fold_noise.ridged(p + Vec3::new(step_index as f32 * 0.03, 1.7, 3.1), 4, 8.5, 2.05, 0.54);
             let along_var = (fold_noise.fbm(p + Vec3::new(5.2, 8.1, 2.4), 3, 3.8, 2.0, 0.5) * 0.5 + 0.5).clamp(0.35, 1.0);
             let fold_mod = (0.52 + 0.95 * fold) * (0.45 + 0.55 * along_var);
 
@@ -305,41 +310,41 @@ impl TectonicSim {
                     | BoundaryType::SubductionOceanic
                     | BoundaryType::ContinentalRift
             ) {
-                self.belt_dist_km[u] = df * hop_km;
+                *belt_dist_km = df * hop_km;
             }
 
             match bt {
                 // Continents that collide soon weld, see `weld_continents`: in place, nothing else would stop them.
-                BoundaryType::Collision if (2..=self.settled).contains(&self.step_index) => {}
+                BoundaryType::Collision if (2..=settled).contains(&step_index) => {}
                 BoundaryType::Collision => {
                     // Active Himalayan/Alpine collision: builds soaring folded ranges (4500–8000 m peaks)
                     let front = (-((df - 1.3) / (max_f * 0.36)).powi(2)).exp();
                     let plateau = (1.0 - norm_d).powf(1.60);
                     let max_orog = 6800.0;
-                    let headroom = (1.0 - self.orogeny_lift_m[u] / max_orog).clamp(0.0, 1.0);
+                    let headroom = (1.0 - *orogeny_lift_m / max_orog).clamp(0.0, 1.0);
                     let dlift = mag * (2150.0 * front + 760.0 * plateau) * fold_mod * headroom;
-                    self.orogeny_lift_m[u] = (self.orogeny_lift_m[u] + dlift).min(max_orog);
+                    *orogeny_lift_m = (*orogeny_lift_m + dlift).min(max_orog);
 
                     let max_thick = 52.0;
-                    let t_head = (1.0 - (self.crust_thickness_km[u] - 33.0) / (max_thick - 33.0)).clamp(0.0, 1.0);
-                    self.crust_thickness_km[u] = (self.crust_thickness_km[u] + mag * 3.0 * plateau * t_head).min(max_thick);
-                    self.crust_age_myr[u] = self.crust_age_myr[u] * (0.86 + 0.14 * norm_d);
+                    let t_head = (1.0 - (*crust_thickness_km - 33.0) / (max_thick - 33.0)).clamp(0.0, 1.0);
+                    *crust_thickness_km = (*crust_thickness_km + mag * 3.0 * plateau * t_head).min(max_thick);
+                    *crust_age_myr = *crust_age_myr * (0.86 + 0.14 * norm_d);
                 }
                 BoundaryType::SubductionContinental => {
-                    if !sub && self.is_continental[u] {
+                    if !sub && *is_continental {
                         // Active Andean volcanic cordillera (3200–6200 m peaks)
                         let peak_d = (max_f * 0.25).max(1.0);
                         let width = (max_f * 0.28).max(1.0);
                         let arc = (-((df - peak_d) / width).powi(2)).exp();
                         let back = (1.0 - norm_d).powf(1.85) * 0.35;
                         let max_orog = 5600.0;
-                        let headroom = (1.0 - self.orogeny_lift_m[u] / max_orog).clamp(0.0, 1.0);
+                        let headroom = (1.0 - *orogeny_lift_m / max_orog).clamp(0.0, 1.0);
                         let dlift = mag * (1950.0 * arc + 540.0 * back) * fold_mod * headroom;
-                        self.orogeny_lift_m[u] = (self.orogeny_lift_m[u] + dlift).min(max_orog);
+                        *orogeny_lift_m = (*orogeny_lift_m + dlift).min(max_orog);
 
                         let max_thick = 48.0;
-                        let t_head = (1.0 - (self.crust_thickness_km[u] - 33.0) / (max_thick - 33.0)).clamp(0.0, 1.0);
-                        self.crust_thickness_km[u] = (self.crust_thickness_km[u] + mag * 2.4 * (arc + back * 0.4) * t_head).min(max_thick);
+                        let t_head = (1.0 - (*crust_thickness_km - 33.0) / (max_thick - 33.0)).clamp(0.0, 1.0);
+                        *crust_thickness_km = (*crust_thickness_km + mag * 2.4 * (arc + back * 0.4) * t_head).min(max_thick);
                     }
                 }
                 BoundaryType::SubductionOceanic => {
@@ -352,59 +357,43 @@ impl TectonicSim {
                         // Arcs are strings of islands: many of their volcanoes never reach the surface.
                         let island = fold_noise.fbm(p + Vec3::new(9.3, 2.6, 7.1), 3, 24.0, 2.0, 0.6);
                         let max_orog = 1900.0 + 2900.0 * smoothstep(-0.10, 0.35, island);
-                        let headroom = (1.0 - self.orogeny_lift_m[u] / max_orog).clamp(0.0, 1.0);
+                        let headroom = (1.0 - *orogeny_lift_m / max_orog).clamp(0.0, 1.0);
                         let dlift = mag * 1850.0 * arc * fold_mod * headroom;
-                        self.orogeny_lift_m[u] = (self.orogeny_lift_m[u] + dlift).min(max_orog);
-                        self.crust_thickness_km[u] = (self.crust_thickness_km[u] + mag * 2.2 * arc).min(24.0);
+                        *orogeny_lift_m = (*orogeny_lift_m + dlift).min(max_orog);
+                        *crust_thickness_km = (*crust_thickness_km + mag * 2.2 * arc).min(24.0);
                     }
                 }
                 BoundaryType::MidOceanRidge => {
-                    if d <= 1 && !self.is_continental[u] {
-                        self.crust_age_myr[u] = 0.0;
-                        self.crust_thickness_km[u] = 6.4;
+                    if d <= 1 && !*is_continental {
+                        *crust_age_myr = 0.0;
+                        *crust_thickness_km = 6.4;
                     }
                 }
                 BoundaryType::ContinentalRift => {
-                    if self.is_continental[u] {
+                    if *is_continental {
                         let graben = (-(df / (max_f * 0.20).max(0.8)).powi(2)).exp();
                         let shoulder_d = (max_f * 0.36).max(1.3);
                         let shoulder = (-((df - shoulder_d) / (max_f * 0.24).max(1.0)).powi(2)).exp();
-                        self.crust_thickness_km[u] = (self.crust_thickness_km[u] - mag * 1.6 * graben).max(13.0);
-                        self.paleo_relief_m[u] = (self.paleo_relief_m[u] + mag * 140.0 * shoulder).min(1200.0);
-                        if d == 0 && self.crust_thickness_km[u] < 16.0 {
-                            self.is_continental[u] = false;
-                            self.continentality[u] = 0.0;
-                            self.crust_thickness_km[u] = 6.5;
-                            self.crust_age_myr[u] = 0.0;
-                            self.orogeny_lift_m[u] = 0.0;
-                            self.paleo_relief_m[u] = 0.0;
+                        *crust_thickness_km = (*crust_thickness_km - mag * 1.6 * graben).max(13.0);
+                        *paleo_relief_m = (*paleo_relief_m + mag * 140.0 * shoulder).min(1200.0);
+                        if d == 0 && *crust_thickness_km < 16.0 {
+                            *is_continental = false;
+                            *continentality = 0.0;
+                            *crust_thickness_km = 6.5;
+                            *crust_age_myr = 0.0;
+                            *orogeny_lift_m = 0.0;
+                            *paleo_relief_m = 0.0;
                         }
                     }
                 }
                 BoundaryType::Transform => {
                     if d <= 1 {
-                        self.paleo_relief_m[u] = (self.paleo_relief_m[u] + sh * 65.0 * (fold - 0.45)).clamp(-400.0, 1100.0);
+                        *paleo_relief_m = (*paleo_relief_m + sh * 65.0 * (fold - 0.45)).clamp(-400.0, 1100.0);
                     }
                 }
                 BoundaryType::None => {}
             }
-
-            if d >= belt_hops {
-                continue;
-            }
-            let pid_u = self.plate_id[u];
-            for &nb in mesh.neighbors_of(u) {
-                let v = nb as usize;
-                if dist[v] == u16::MAX && self.plate_id[v] == pid_u {
-                    dist[v] = d + 1;
-                    prop_type[v] = bt;
-                    prop_stress[v] = prop_stress[u];
-                    prop_shear[v] = sh;
-                    prop_sub[v] = sub;
-                    queue.push_back(v);
-                }
-            }
-        }
+        });
 
         // 5. Mantle plumes: they stay in place & pierce the plates that slide over them.
         let now = self.step_index as f32 * dt;
@@ -470,15 +459,23 @@ impl TectonicSim {
         /// Of the sea floor that opens: far from any drawn coast.
         const OFFSHORE_KM: f32 = -2000.0;
 
+        // The fastest plate goes that many cells further, whatever the way.
+        let fastest = present.iter().map(|&p| self.euler_speeds[p].abs()).fold(0.0, f32::max);
+        let around = plates_around(mesh, &self.plate_id, fastest * dt * DRIFT_RAD_PER_MYR);
+
+        let far = |cell: usize, dir: Vec3| (mesh.positions[cell] - dir).length_sq();
         let carried: Vec<Crust> = (0..n)
             .into_par_iter()
-            .map(|i| {
+            // Each cell is often next to the one before, & what each plate brings there too.
+            .map_init(|| [0usize; 32], |last, i| {
                 let mut best: Option<Arrival> = None;
                 let (mut filled, mut hit) = (0.0f32, NOBODY);
-                for &p in &present {
+                for p in (0..self.plate_count).filter(|&p| around[i] >> p & 1 != 0) {
                     let angle = -self.euler_speeds[p] * dt * DRIFT_RAD_PER_MYR;
                     let upstream = mesh.positions[i].rotate_around(self.euler_axes[p], angle).normalize();
-                    let (nearest, from) = mesh.sample_weights_from(upstream, i);
+                    let hint = if far(last[p], upstream) < far(i, upstream) { last[p] } else { i };
+                    let (nearest, from) = mesh.sample_weights_from(upstream, hint);
+                    last[p] = nearest;
                     let (mut share, mut land) = (0.0f32, 0.0f32);
                     for (c, w) in from {
                         if self.plate_id[c] as usize == p {
@@ -590,9 +587,11 @@ impl TectonicSim {
     /// Gives cells without a plate to the closest one.
     fn spread_plates(&mut self, mesh: &SphereMesh) {
         let bare = |id: u16| id == u16::MAX;
-        let mut queue: VecDeque<usize> = (0..self.plate_id.len())
+        let edge: Vec<usize> = (0..self.plate_id.len())
+            .into_par_iter()
             .filter(|&i| !bare(self.plate_id[i]) && mesh.neighbors_of(i).iter().any(|&v| bare(self.plate_id[v as usize])))
             .collect();
+        let mut queue = VecDeque::from(edge);
         while let Some(i) = queue.pop_front() {
             for &nb in mesh.neighbors_of(i) {
                 if bare(self.plate_id[nb as usize]) {
@@ -953,8 +952,6 @@ pub fn run_elevation_phase1(
     // 3. Calibrate sea level so land area matches `params.planet.land_fraction`, or the drawing. Water comes from the
     // ocean: hollows it cannot reach stay land, where `lakes` fills them if it rains enough.
     let reached = continents::flood_levels(mesh, &elev, &tec.is_continental);
-    let mut sorted = reached.clone();
-    sorted.sort_unstable_by(|a, b| a.total_cmp(b));
     let land_fraction = if tec.shore_km.is_empty() {
         params.planet.land_fraction
     } else {
@@ -963,7 +960,7 @@ pub fn run_elevation_phase1(
     let sea_idx = ((1.0 - land_fraction) * (n - 1) as f32)
         .round()
         .clamp(0.0, (n - 1) as f32) as usize;
-    let sea_level_offset_m = sorted[sea_idx];
+    let sea_level_offset_m = *reached.clone().select_nth_unstable_by(sea_idx, |a, b| a.total_cmp(b)).1;
 
     let mut land_norm = vec![0.0f32; n];
     let mut max_land = 1.0f32;
@@ -1033,6 +1030,15 @@ fn assign_plates(
         .collect()
 }
 
+/// Plates of all the cells next to any point at `reach` radians of each cell at most, and maybe of a few others: one bit
+/// for each.
+fn plates_around(mesh: &SphereMesh, plate_id: &[u16], reach: f32) -> Vec<u32> {
+    assert!(plate_id.iter().all(|&p| p < 32));
+    // No row of cells is that narrow.
+    let rows = (reach / (0.6 * mesh.avg_edge_rad)) as usize + 3;
+    sweep(mesh, plate_id.iter().map(|&p| 1 << p).collect(), rows, |_, own, nbs, _| nbs.into_iter().fold(*own, |all, nb| all | nb))
+}
+
 fn classify_boundaries(
     mesh: &SphereMesh,
     plate_id: &[u16],
@@ -1045,15 +1051,15 @@ fn classify_boundaries(
     let mut raw_stress = vec![0.0f32; n];
     let mut raw_shear = vec![0.0f32; n];
     let mut is_subducting = vec![false; n];
-    let mut boundary_cells = Vec::new();
+    let between = |i: &usize| mesh.neighbors_of(*i).iter().any(|&nb| plate_id[nb as usize] != plate_id[*i]);
+    let boundary_cells: Vec<usize> = (0..n).into_par_iter().filter(between).collect();
 
-    for i in 0..n {
+    for &i in &boundary_cells {
         let p_i = plate_id[i] as usize;
         let c_i = is_continental[i];
         let pos_i = mesh.positions[i];
         let v_i = euler_poles[p_i].cross(pos_i);
 
-        let mut is_boundary = false;
         let mut conv_acc = 0.0f32;
         let mut shear_acc = 0.0f32;
         let mut count = 0.0f32;
@@ -1064,7 +1070,6 @@ fn classify_boundaries(
             let j = nb as usize;
             let p_j = plate_id[j] as usize;
             if p_j != p_i {
-                is_boundary = true;
                 other_plate = p_j;
                 if is_continental[j] {
                     other_cont += 1;
@@ -1081,43 +1086,40 @@ fn classify_boundaries(
             }
         }
 
-        if is_boundary {
-            let conv = (conv_acc / count.max(1.0)).clamp(-1.5, 1.5);
-            let shear = (shear_acc / count.max(1.0)).clamp(0.0, 1.5);
-            let other_is_cont = other_cont > 0;
+        let conv = (conv_acc / count.max(1.0)).clamp(-1.5, 1.5);
+        let shear = (shear_acc / count.max(1.0)).clamp(0.0, 1.5);
+        let other_is_cont = other_cont > 0;
 
-            raw_stress[i] = conv;
-            raw_shear[i] = shear;
-            boundary_cells.push(i);
+        raw_stress[i] = conv;
+        raw_shear[i] = shear;
 
-            btype[i] = if shear > 1.45 * conv.abs() && shear > 0.16 {
-                BoundaryType::Transform
-            } else if conv > 0.08 {
-                match (c_i, other_is_cont) {
-                    (true, true) => BoundaryType::Collision,
-                    (true, false) => {
-                        is_subducting[i] = false;
-                        BoundaryType::SubductionContinental
-                    }
-                    (false, true) => {
-                        is_subducting[i] = true;
-                        BoundaryType::SubductionContinental
-                    }
-                    (false, false) => {
-                        is_subducting[i] = plate_base_age[p_i] >= plate_base_age[other_plate];
-                        BoundaryType::SubductionOceanic
-                    }
+        btype[i] = if shear > 1.45 * conv.abs() && shear > 0.16 {
+            BoundaryType::Transform
+        } else if conv > 0.08 {
+            match (c_i, other_is_cont) {
+                (true, true) => BoundaryType::Collision,
+                (true, false) => {
+                    is_subducting[i] = false;
+                    BoundaryType::SubductionContinental
                 }
-            } else if conv < -0.08 {
-                if !c_i && !other_is_cont {
-                    BoundaryType::MidOceanRidge
-                } else {
-                    BoundaryType::ContinentalRift
+                (false, true) => {
+                    is_subducting[i] = true;
+                    BoundaryType::SubductionContinental
                 }
+                (false, false) => {
+                    is_subducting[i] = plate_base_age[p_i] >= plate_base_age[other_plate];
+                    BoundaryType::SubductionOceanic
+                }
+            }
+        } else if conv < -0.08 {
+            if !c_i && !other_is_cont {
+                BoundaryType::MidOceanRidge
             } else {
-                BoundaryType::Transform
-            };
-        }
+                BoundaryType::ContinentalRift
+            }
+        } else {
+            BoundaryType::Transform
+        };
     }
 
     (btype, raw_stress, raw_shear, is_subducting, boundary_cells)
@@ -1136,5 +1138,31 @@ pub(crate) fn smooth_field(mesh: &SphereMesh, field: &mut Vec<f32>, passes: usiz
             *out = sum / (2.0 + nbs.len() as f32);
         });
         std::mem::swap(field, &mut next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plate that `plates_around` leaves out brings nothing to the cell, see `carry_crust`.
+    #[test]
+    fn no_plate_comes_from_further_than_it_moves() {
+        let mut rng = WorldSeed(3).stage("plates");
+        for (level, reach) in [(5, 0.02f32), (5, 0.3), (6, 0.083)] {
+            let mesh = SphereMesh::generate(level);
+            let centers: Vec<Vec3> = (0..32).map(|_| rng.unit_sphere()).collect();
+            let plate_id: Vec<u16> = mesh.positions.iter().map(|p| (0..32).max_by(|&a, &b| centers[a].dot(*p).total_cmp(&centers[b].dot(*p))).unwrap() as u16).collect();
+            let around = plates_around(&mesh, &plate_id, reach);
+            assert!(around.iter().map(|a| a.count_ones()).min().unwrap() < 4);
+            for _ in 0..40 {
+                // Cells on the equator of the axis go the furthest.
+                let axis = rng.unit_sphere();
+                for i in 0..mesh.cell_count() {
+                    let (_, from) = mesh.sample_weights_from(mesh.positions[i].rotate_around(axis, reach).normalize(), i);
+                    assert!(from.iter().all(|&(c, _)| around[i] >> plate_id[c] & 1 == 1), "cell {i} of level {level}");
+                }
+            }
+        }
     }
 }

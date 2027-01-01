@@ -7,6 +7,7 @@ use crate::lakes::LakeMap;
 use crate::ocean::{sea_surface_c, OceanState};
 use crate::rivers::RiverNetwork;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use world_core::math::smoothstep;
 use world_core::state::precipitation_mm;
 use world_core::surface::{reef_suitability, sea_biome, Site};
@@ -63,34 +64,45 @@ pub fn run_surface(w: &Inputs) -> SurfaceState {
         .collect();
 
     let lapse = w.params.climate.lapse_rate_c_per_km;
-    let (cells, snowline_m) = (0..n)
+    let site = |i: usize| {
+        let landform = w.hydro.landform[i];
+        let is = |l: Landform| f32::from(landform == l);
+        Site {
+            elev_m: h[i],
+            temp_c: w.climate.temperature_c[i],
+            rain_mm: precipitation_mm(w.climate.moisture[i]),
+            cycle: w.climate.cycle[i],
+            slope: w.hydro.slope[i],
+            alpine: smoothstep(350.0, 1600.0, w.tectonics.orogeny_lift_m[i]),
+            alluvium: w.rivers.plain[i],
+            delta: is(Landform::Delta),
+            salt: w.lakes.salt[i],
+            sand: 0.0, // Sand seas are smaller than cells: only the maps know them.
+            lava: 0.0,
+            ash: smoothstep(500.0, 1800.0, w.tectonics.hotspot_lift_m[i]),
+        }
+    };
+    let surface = |i: usize, site: &Site| {
+        let mut s = site.surface();
+        if h[i] <= 0.0 {
+            // The mean depth of a cell hides its shoals: call reef what lies on a shelf.
+            let shelf = smoothstep(-400.0, -100.0, h[i]);
+            s.biome = sea_biome(h[i], site.temp_c, reef[i] * shelf);
+        }
+        s
+    };
+    // Eight cells at a time; the last one comes again to fill the last group.
+    let (cells, snowlines): (Vec<[Surface; 8]>, Vec<[f32; 8]>) = (0..n.div_ceil(8))
         .into_par_iter()
-        .map(|i| {
-            let landform = w.hydro.landform[i];
-            let is = |l: Landform| f32::from(landform == l);
-            let site = Site {
-                elev_m: h[i],
-                temp_c: w.climate.temperature_c[i],
-                rain_mm: precipitation_mm(w.climate.moisture[i]),
-                cycle: w.climate.cycle[i],
-                slope: w.hydro.slope[i],
-                alpine: smoothstep(350.0, 1600.0, w.tectonics.orogeny_lift_m[i]),
-                alluvium: w.rivers.plain[i],
-                delta: is(Landform::Delta),
-                salt: w.lakes.salt[i],
-                sand: 0.0, // Sand seas are smaller than cells: only the maps know them.
-                lava: 0.0,
-                ash: smoothstep(500.0, 1800.0, w.tectonics.hotspot_lift_m[i]),
-            };
-            let mut s = site.surface();
-            if h[i] <= 0.0 {
-                // The mean depth of a cell hides its shoals: call reef what lies on a shelf.
-                let shelf = smoothstep(-400.0, -100.0, h[i]);
-                s.biome = sea_biome(h[i], site.temp_c, reef[i] * shelf);
-            }
-            (s, site.snowline_m(lapse))
+        .map(|group| {
+            let cells: [usize; 8] = std::array::from_fn(|k| (8 * group + k).min(n - 1));
+            let sites = cells.map(site);
+            (std::array::from_fn(|k| surface(cells[k], &sites[k])), Site::snowlines_m(&sites, lapse))
         })
         .unzip();
+    let (mut cells, mut snowline_m) = (cells.into_flattened(), snowlines.into_flattened());
+    cells.truncate(n);
+    snowline_m.truncate(n);
 
     SurfaceState { cells, snowline_m, reef, sediment_mg_l }
 }
@@ -101,24 +113,28 @@ fn river_mud_kg_s(w: &Inputs) -> Vec<f32> {
     let n = w.mesh.cell_count();
     let h = &w.elevation.elevation_m;
     let radius_km = w.params.planet.radius_km;
-    let (mut area_km2, mut heat, mut top_m) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
-    for i in (0..n).filter(|&i| h[i] > 0.0) {
-        let mouth = w.rivers.basin[i] as usize;
-        let area = w.mesh.areas[i] * radius_km * radius_km;
-        area_km2[mouth] += area;
-        heat[mouth] += area * w.climate.temperature_c[i];
-        top_m[mouth] = top_m[mouth].max(h[i]);
-    }
-    let mut out = vec![0.0f32; n];
-    for i in (0..n).filter(|&i| area_km2[i] > 0.0) {
-        let sea = w.rivers.receiver[i] as usize;
-        if h[sea] > 0.0 {
-            continue; // Closed basins keep their mud.
+    let (basin, receiver) = (&w.rivers.basin, &w.rivers.receiver);
+    // Closed basins keep their mud.
+    let mouths: Vec<u32> = (0..n as u32).into_par_iter().filter(|&i| h[i as usize] > 0.0 && h[receiver[i as usize] as usize] <= 0.0).collect();
+    // Each thread looks for the cells of some of them.
+    let some = mouths.len().div_ceil(rayon::current_num_threads()).max(1);
+    let brought = mouths.par_chunks(some).flat_map_iter(|mouths| {
+        // Area (km2), sum of the temperatures over it, highest point (m)
+        let mut lands = vec![(0.0f32, 0.0f32, 0.0f32); mouths.len()];
+        let all = mouths[0]..=mouths[mouths.len() - 1];
+        for i in (0..n).filter(|&i| all.contains(&basin[i]) && h[i] > 0.0) {
+            let Ok(k) = mouths.binary_search(&basin[i]) else { continue };
+            let (land, area) = (&mut lands[k], w.mesh.areas[i] * radius_km * radius_km);
+            *land = (land.0 + area, land.1 + area * w.climate.temperature_c[i], land.2.max(h[i]));
         }
-        let flow_km3 = w.hydro.discharge_m3s[i] * 0.031_557_6; // per year
-        let temp = heat[i] / area_km2[i];
-        out[sea] += 0.02 * flow_km3.powf(0.31) * area_km2[i].sqrt() * (top_m[i] / 1000.0) * temp.max(2.0);
-    }
+        mouths.iter().zip(lands).map(|(&i, (area_km2, heat, top_m))| {
+            let flow_km3 = w.hydro.discharge_m3s[i as usize] * 0.031_557_6; // per year
+            let temp = heat / area_km2;
+            (receiver[i as usize] as usize, 0.02 * flow_km3.powf(0.31) * area_km2.sqrt() * (top_m / 1000.0) * temp.max(2.0))
+        })
+    });
+    let mut out = vec![0.0f32; n];
+    brought.collect::<Vec<_>>().into_iter().for_each(|(sea, mud)| out[sea] += mud);
     out
 }
 
@@ -127,54 +143,60 @@ fn spread_mud(w: &Inputs, source_kg_s: &[f32]) -> Vec<f32> {
     let n = w.mesh.cell_count();
     let h = &w.elevation.elevation_m;
     let radius_m = w.params.planet.radius_km * 1000.0;
-    // Water exchanged with each neighbor (m3/s): what flows in, and the total that leaves
-    let rows: Vec<(Vec<(u32, f32)>, f32)> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            if h[i] > 0.0 {
-                return (Vec::new(), 1.0);
-            }
+    // At each sweep mud goes one cell further: these cells come by the number of sweeps that it takes to get there.
+    const AWAY: u32 = u32::MAX;
+    let place: Vec<AtomicU32> = (0..n).into_par_iter().map(|_| AtomicU32::new(AWAY)).collect();
+    let reach = |i: &u32| h[*i as usize] <= 0.0 && place[*i as usize].load(Relaxed) == AWAY && place[*i as usize].swap(0, Relaxed) == AWAY;
+    let mut muddy: Vec<u32> = (0..n as u32).into_par_iter().filter(|&i| source_kg_s[i as usize] > 0.0).filter(reach).collect();
+    let mut reached = vec![0, muddy.len()];
+    for sweep in 1..PLUME_SWEEPS {
+        let next: Vec<u32> = muddy[reached[sweep - 1]..].par_iter().flat_map_iter(|&i| w.mesh.neighbors_of(i as usize)).copied().filter(reach).collect();
+        muddy.extend(next);
+        reached.push(muddy.len());
+    }
+    muddy.par_iter().enumerate().for_each(|(k, &i)| place[i as usize].store(k as u32, Relaxed));
+    // Water exchanged with each neighbor (m3/s): what flows in from which of these cells, and the total that leaves
+    let rows: Vec<([(u32, f32); 6], f32)> = muddy
+        .par_iter()
+        .map(|&i| {
+            let i = i as usize;
             let p = w.mesh.positions[i];
-            let nbs = w.mesh.neighbors_of(i);
             let area = w.mesh.areas[i] * radius_m * radius_m;
-            let mut leaving = SETTLING * area;
-            let inflow = nbs
-                .iter()
-                .filter(|&&j| h[j as usize] <= 0.0)
-                .map(|&j| {
-                    let away = w.mesh.positions[j as usize] - p;
-                    let dist = away.length();
-                    // Hexagons: each side is 1 / sqrt(3) of the distance between centers.
-                    let door_m2 = dist * radius_m * 0.577 * PLUME_DEPTH_M;
-                    let current = (w.ocean.current[i] + w.ocean.current[j as usize]) * 0.5;
-                    let out = current.dot(away) / dist * door_m2;
-                    let mix = PLUME_MIXING / (dist * radius_m) * door_m2;
-                    leaving += out.max(0.0) + mix;
-                    (j, (-out).max(0.0) + mix)
-                })
-                .collect();
+            let (mut inflow, mut leaving) = ([(0, 0.0); 6], SETTLING * area);
+            for (row, &j) in inflow.iter_mut().zip(w.mesh.neighbors_of(i).iter().filter(|&&j| h[j as usize] <= 0.0)) {
+                let away = w.mesh.positions[j as usize] - p;
+                let dist = away.length();
+                // Hexagons: each side is 1 / sqrt(3) of the distance between centers.
+                let door_m2 = dist * radius_m * 0.577 * PLUME_DEPTH_M;
+                let current = (w.ocean.current[i] + w.ocean.current[j as usize]) * 0.5;
+                let out = current.dot(away) / dist * door_m2;
+                let mix = PLUME_MIXING / (dist * radius_m) * door_m2;
+                leaving += out.max(0.0) + mix;
+                let from = place[j as usize].load(Relaxed);
+                if from != AWAY {
+                    *row = (from, (-out).max(0.0) + mix);
+                }
+            }
             (inflow, leaving)
         })
         .collect();
-    let mut mud = vec![0.0f32; n];
-    for _ in 0..PLUME_SWEEPS {
-        mud = rows
-            .par_iter()
-            .enumerate()
-            .map(|(i, (inflow, leaving))| {
-                let brought: f32 = inflow.iter().map(|&(j, q)| q * mud[j as usize]).sum();
-                // kg/m3 to mg/l
-                (brought + source_kg_s[i] * 1000.0) / leaving
-            })
-            .collect();
+    let (mut mud, mut next) = (vec![0.0f32; muddy.len()], vec![0.0f32; muddy.len()]);
+    for &count in &reached[1..] {
+        next[..count].par_iter_mut().zip(&rows).zip(&muddy).for_each(|((next, (inflow, leaving)), &i)| {
+            let brought: f32 = inflow.iter().map(|&(j, q)| q * mud[j as usize]).sum();
+            // kg/m3 to mg/l
+            *next = (brought + source_kg_s[i as usize] * 1000.0) / leaving;
+        });
+        std::mem::swap(&mut mud, &mut next);
     }
-    (0..n).into_par_iter().map(|i| if h[i] > 0.0 { 0.0 } else { mud[i] }).collect()
+    place.into_par_iter().map(|k| match k.into_inner() { AWAY => 0.0, k => mud[k as usize] }).collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{WorldPipeline, WorldSnapshot};
-    use world_core::{Koppen, Permafrost, WorldParams};
+    use world_core::{Koppen, Permafrost};
 
     fn world(edit: impl Fn(&mut WorldParams)) -> WorldSnapshot {
         let mut p = WorldParams::default();
@@ -224,6 +246,53 @@ mod tests {
         // Some rivers cloud the sea at their mouth, and mud never reaches the open ocean.
         let mud = &s.sediment_mg_l;
         assert!(mud.iter().all(|m| m.is_finite() && *m >= 0.0) && mud.iter().any(|&m| m > 1.0));
+    }
+
+    #[test]
+    fn mud_spreads_as_if_followed_everywhere() {
+        let snapshot = world(|_| {});
+        let w = Inputs {
+            mesh: &snapshot.mesh, params: &snapshot.params, tectonics: &snapshot.tectonics, elevation: &snapshot.elevation,
+            climate: &snapshot.annual_climate, hydro: &snapshot.hydro, rivers: &snapshot.rivers, lakes: &snapshot.lakes, ocean: &snapshot.ocean,
+        };
+        let (h, n, radius_km) = (&w.elevation.elevation_m, w.mesh.cell_count(), w.params.planet.radius_km);
+        let (mut area_km2, mut heat, mut top_m) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
+        for i in (0..n).filter(|&i| h[i] > 0.0) {
+            let (mouth, area) = (w.rivers.basin[i] as usize, w.mesh.areas[i] * radius_km * radius_km);
+            area_km2[mouth] += area;
+            heat[mouth] += area * w.climate.temperature_c[i];
+            top_m[mouth] = top_m[mouth].max(h[i]);
+        }
+        let mut source = vec![0.0f32; n];
+        for i in (0..n).filter(|&i| area_km2[i] > 0.0 && h[w.rivers.receiver[i] as usize] <= 0.0) {
+            let flow_km3 = w.hydro.discharge_m3s[i] * 0.031_557_6;
+            let temp = heat[i] / area_km2[i];
+            source[w.rivers.receiver[i] as usize] += 0.02 * flow_km3.powf(0.31) * area_km2[i].sqrt() * (top_m[i] / 1000.0) * temp.max(2.0);
+        }
+        assert!(river_mud_kg_s(&w) == source);
+
+        let radius_m = radius_km * 1000.0;
+        let mut mud = vec![0.0f32; n];
+        for _ in 0..PLUME_SWEEPS {
+            mud = (0..n).map(|i| {
+                if h[i] > 0.0 {
+                    return 0.0;
+                }
+                let (mut brought, mut leaving) = (0.0f32, SETTLING * (w.mesh.areas[i] * radius_m * radius_m));
+                for &j in w.mesh.neighbors_of(i).iter().filter(|&&j| h[j as usize] <= 0.0) {
+                    let j = j as usize;
+                    let away = w.mesh.positions[j] - w.mesh.positions[i];
+                    let dist = away.length();
+                    let door_m2 = dist * radius_m * 0.577 * PLUME_DEPTH_M;
+                    let out = ((w.ocean.current[i] + w.ocean.current[j]) * 0.5).dot(away) / dist * door_m2;
+                    let mix = PLUME_MIXING / (dist * radius_m) * door_m2;
+                    leaving += out.max(0.0) + mix;
+                    brought += ((-out).max(0.0) + mix) * mud[j];
+                }
+                (brought + source[i] * 1000.0) / leaving
+            }).collect();
+        }
+        assert!(spread_mud(&w, &source) == mud && mud == snapshot.surface.sediment_mg_l);
     }
 
     #[test]

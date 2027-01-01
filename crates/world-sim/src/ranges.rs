@@ -1,7 +1,9 @@
 //! Hills & mountain ranges that plate collisions raise, before anything wears them.
 
 use crate::mouths::rolling;
+use crate::refine::band_near;
 use crate::rivers::ruggedness;
+use std::array::from_fn;
 use std::f32::consts::TAU;
 use world_core::math::{lerp, smoothstep, Vec3};
 use world_core::noise::Noise3D;
@@ -51,7 +53,7 @@ const FOLD_FREQ: f32 = 6371.0 / FOLD_KM;
 
 /// The same for the cells of the simulation.
 pub struct Ranges {
-    macro_: Noise3D,
+    pub macro_: Noise3D,
     ridge: Noise3D,
 }
 
@@ -63,18 +65,53 @@ impl Ranges {
         Self { macro_: noise("lod_macro"), ridge: noise("lod_ridge") }
     }
 
-    /// At `dir`, in cell `i` whose region stands at `ground_m` & drops by `drop_m` over a cell of 60 km.
-    pub fn raised_m(&self, dir: Vec3, ground_m: f32, drop_m: f32, tec: &TectonicState, i: usize, nyquist: f32) -> f32 {
+    /// Bends of the ranges & how irregular they are, at eight points close to each other.
+    pub fn lies(&self) -> impl FnMut(&[[f32; 8]; 3]) -> [(Vec3, f32); 8] + '_ {
+        let mut warp = self.macro_.trio([Vec3::new(5.3, 1.1, 7.8), Vec3::new(1.9, 8.4, 3.2), Vec3::new(7.1, 3.6, 9.5)], 3, 10.5, 2.0, 0.5, f32::INFINITY);
+        move |p| {
+            let ([x, y, z], far) = (warp(p), [13.7, 2.9, 7.1]);
+            let jitter = band_near(&self.macro_, &from_fn(|d| p[d].map(|c| c + far[d])), 4, 28.0, 2.1, 0.5, f32::INFINITY);
+            from_fn(|k| (Vec3::new(x[k], y[k], z[k]), jitter[k]))
+        }
+    }
+
+    /// At `dir`, in cell `i` whose region stands at `ground_m` & drops by `drop_m` over a cell of 60 km. The last one comes
+    /// from `lies`.
+    pub fn raised_m(&self, dir: Vec3, ground_m: f32, drop_m: f32, tec: &TectonicState, i: usize, nyquist: f32, (warp, jitter): (Vec3, f32)) -> f32 {
         let uplift_m = tec.orogeny_lift_m[i] + 0.72 * tec.paleo_relief_m[i];
-        let warp = |o: Vec3| self.macro_.fbm(dir + o, 3, 10.5, 2.0, 0.5);
         raised_m(&self.ridge, dir, &Lie {
             elev_m: ground_m,
             alpine: ruggedness(uplift_m, ground_m, drop_m),
             young: (tec.orogeny_lift_m[i] / 1800.0).min(1.0),
             belt_km: tec.belt_dist_km[i],
-            jitter: self.macro_.fbm(dir + Vec3::new(13.7, 2.9, 7.1), 4, 28.0, 2.1, 0.5),
+            jitter,
             rolling: rolling(drop_m),
-            warp: Vec3::new(warp(Vec3::new(5.3, 1.1, 7.8)), warp(Vec3::new(1.9, 8.4, 3.2)), warp(Vec3::new(7.1, 3.6, 9.5))),
+            warp,
         }, nyquist)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refine::{eight, fine_mesh, wide_mesh, Refiner};
+
+    #[test]
+    fn cells_side_by_side_get_what_each_would_alone() {
+        let (params, refiner) = (WorldParams::default(), Refiner::new(WorldSeed(5)));
+        let ranges = Ranges::new(&params);
+        let (wide, mesh) = (wide_mesh(), &fine_mesh().mesh);
+        let mut lies = ranges.lies();
+        for first in (0..mesh.cell_count() - 8).step_by(70_001) {
+            let at = eight(|k| mesh.positions[first + k]);
+            let (lies, hills) = (lies(&at), band_near(&ranges.ridge, &at, 4, 105.0, 2.1, 0.52, 400.0));
+            for k in 0..8 {
+                let p = mesh.positions[first + k];
+                let warp = |x, y, z| ranges.macro_.fbm(p + Vec3::new(x, y, z), 3, 10.5, 2.0, 0.5);
+                assert_eq!(lies[k], (Vec3::new(warp(5.3, 1.1, 7.8), warp(1.9, 8.4, 3.2), warp(7.1, 3.6, 9.5)), ranges.macro_.fbm(p + Vec3::new(13.7, 2.9, 7.1), 4, 28.0, 2.1, 0.5)));
+                assert_eq!(hills[k], ranges.ridge.fbm_band(p, 4, 105.0, 2.1, 0.52, 400.0));
+                assert_eq!(refiner.around(first + k), wide.smooth_weights(p, wide.nearest_cell(p)));
+            }
+        }
     }
 }

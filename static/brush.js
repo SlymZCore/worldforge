@@ -1,7 +1,7 @@
 // Sculpts the world on screen by hand: relief, lakes, biomes, plants, rocks, snow & sand, see hand.rs.
 // - A stroke acts once along its path, in full up to a share of the radius (the hardness), then less & less to its edge.
-// - The strokes are part of the settings of the world: each change sends the whole list. The server draws them at once;
-//   rivers follow once the hand rests.
+// - The strokes are part of the settings of the world: each change sends the whole list. The server draws them at once,
+//   even those still being painted; rivers follow once the hand rests.
 
 const BRUSH_TOOLS = {
   raise: { kind: "height", color: [255, 176, 82] },
@@ -20,7 +20,7 @@ const REMOVING_COLOR = [226, 74, 74];
 const BRUSH_KM = [0.5, 2000];
 const BRUSH_M = [5, 4000]; // height that a stroke adds or removes
 const MAX_BRUSH_POINTS = 1000; // of a stroke, for the server
-const RIVERS_MS = 1200; // rest of the hand before rivers are worked out again
+const RIVERS_MS = 300; // rest of the hand before rivers are worked out again
 
 const brush = {
   tool: "raise",
@@ -31,12 +31,12 @@ const brush = {
   adding: true, // elements are added rather than removed
   hand: false, // the space bar is down: the globe is dragged instead of painted
   cursor: null, // on the page, in pixels
-  stroke: null, // { color, radius, path, dirs, rings } while the button is down
+  stroke: null, // { color, radius, path, dirs, rings, sent, shown, asked } while the button is down
   trails: [], // strokes whose tiles have not come yet
-  edits: [], // strokes of the world on screen, those on their way included
+  edits: [], // strokes of the world on screen, those on their way included, but for the one being painted
   undo: [],
   redo: [],
-  wanted: null, // the next list to send
+  wanted: false, // there is something new to send
   sending: false,
   drawn: false, // something is left on the canvas
 };
@@ -71,7 +71,13 @@ function walk(dirs, to, gap) {
 function changedStrokes(before = [], next = []) {
   let same = 0;
   while (same < before.length && same < next.length && JSON.stringify(before[same]) === JSON.stringify(next[same])) same++;
-  return [...before.slice(same), ...next.slice(same)];
+  const gone = before.slice(same), added = next.slice(same);
+  // A stroke that goes on only changes the ground around its new end. A lake rises or falls as a whole.
+  if (gone.length === 1 && added.length === 1 && gone[0].tool !== "lake") {
+    const [{ path: from, ...old }, { path: to, ...now }] = [gone[0], added[0]];
+    if (JSON.stringify(old) === JSON.stringify(now) && from.every((at, k) => at[0] === to[k]?.[0] && at[1] === to[k][1])) return [{ ...now, path: to.slice(from.length - 1) }];
+  }
+  return [...gone, ...added];
 }
 
 // The list `mine`, made from `before`, once another window has made `theirs` from it.
@@ -103,7 +109,8 @@ function touchedBy(strokes, planetKm) {
 const withEdits = ({ edits, ...params }, next) => (next.length ? { ...params, edits: next } : params);
 
 function setEdits(next) {
-  brush.edits = brush.wanted = next;
+  brush.edits = next;
+  brush.wanted = true;
   state.params = withEdits(state.params, next);
   refreshBrush();
   sendEdits();
@@ -115,8 +122,10 @@ async function sendEdits() {
   brush.sending = true;
   try {
     for (let refused = 0; brush.wanted; ) {
-      const list = brush.wanted, planet = planetOf(worldShown), before = worldShown.edits;
-      brush.wanted = null;
+      const { stroke, edits } = brush, painted = stroke?.dirs.length;
+      const list = stroke ? [...edits, strokeSoFar(stroke)] : edits, planet = planetOf(worldShown), before = worldShown.edits;
+      brush.wanted = false;
+      if (stroke) stroke.asked = stroke.path.length;
       const res = await fetch(`/api/edit?ver=${state.version}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -125,7 +134,8 @@ async function sendEdits() {
       const world = await res.json().catch(() => ({}));
       if (res.ok) {
         refused = 0;
-        if (world.version > state.version) showWorld(world);
+        if (stroke) stroke.shown = painted;
+        if (world.version > state.version) showWorld(world, true);
         continue;
       }
       // Rivers may just have followed the stroke before: the same world has another version.
@@ -133,8 +143,8 @@ async function sendEdits() {
         await (making ?? followWorld());
         if (!changedStrokes(worldShown.edits, list).length) continue;
         if (planetOf(worldShown) === planet) {
-          brush.wanted = rebase(before, brush.wanted ?? list, worldShown.edits);
-          brush.edits = brush.wanted;
+          brush.edits = rebase(before, brush.edits, worldShown.edits);
+          brush.wanted = true;
           state.params = withEdits(state.params, brush.edits);
           continue;
         }
@@ -142,7 +152,8 @@ async function sendEdits() {
       throw new Error(world.error ?? `erreur ${res.status}`);
     }
   } catch (error) {
-    brush.wanted = null;
+    brush.wanted = false;
+    brush.stroke = null;
     brush.trails = [];
     resetEdits(worldShown);
     state.params = withEdits(state.params, brush.edits);
@@ -159,7 +170,7 @@ function resetEdits(params) {
 
 // Called by app.js whenever the world changes.
 function showEdits(params) {
-  if (brush.sending) return; // the strokes on their way come after this world
+  if (brush.sending || brush.stroke) return; // the strokes on their way come after this world
   if (changedStrokes(brush.edits, params.edits).length) resetEdits(params);
   refreshBrush();
 }
@@ -220,13 +231,27 @@ function paintTo({ dir, distance }) {
   for (const d of stroke.dirs.slice(first)) stroke.rings.push(ringAround(d, stroke.radius, 20, () => 1 + sampleSurfaceDisp(d, exag)));
 }
 
+const strokeSoFar = ({ sent, path }) => ({ ...sent, path: path.map(strokePoint) });
+
+// Shows what is being painted, once the tiles of the last time are there: asked for too often, none would ever come.
+function showStroke() {
+  const { stroke } = brush;
+  // What can be seen on the ground needs no stain any more.
+  stroke.rings.fill(null, 0, stroke.shown);
+  if (stroke.path.length === stroke.asked || brush.sending || making || waiting) return;
+  brush.wanted = true;
+  sendEdits();
+}
+
 function endBrushStroke(keep) {
   const { stroke } = brush;
   if (!stroke) return;
   brush.stroke = null;
-  if (!keep || making || waiting) return; // a stroke must not land on the next world
-  brush.trails.push(stroke);
-  changeEdits([...brush.edits, { ...stroke.sent, path: stroke.path.map(strokePoint) }]);
+  if (making || waiting) return; // a stroke must not land on the next world
+  if (keep) {
+    brush.trails.push(stroke);
+    changeEdits([...brush.edits, strokeSoFar(stroke)]);
+  } else if (stroke.asked) setEdits(brush.edits);
 }
 
 // Before the listeners of app.js, which would move the camera
@@ -245,6 +270,8 @@ canvas.addEventListener("pointerdown", (e) => {
     path: [],
     dirs: [],
     rings: [],
+    shown: 0, // how many of these rings the world on screen has
+    asked: 0, // points of the path sent
   };
   paintTo(ground);
 }, true);
@@ -292,7 +319,10 @@ function projector(cam, w, h) {
 
 // Called at each frame.
 function drawBrush(cam, reliefExag, drawList) {
-  if (brush.trails.length && !brush.sending && !drawList.some((item) => item.entry.stale)) brush.trails = [];
+  if ((brush.trails.length || brush.stroke) && !drawList.some((item) => item.entry.stale)) {
+    if (!brush.sending) brush.trails = [];
+    if (brush.stroke) showStroke();
+  }
   const busy = brushIsOpen() || brush.trails.length > 0;
   if (!busy && !brush.drawn) return;
   brush.drawn = busy;
@@ -307,7 +337,7 @@ function drawBrush(cam, reliefExag, drawList) {
   // Discs that all turn the same way leave one even stain, wherever they overlap.
   for (const { rings, color } of brush.stroke ? [...brush.trails, brush.stroke] : brush.trails) {
     ctx.beginPath();
-    for (const ring of rings) {
+    for (const ring of rings.filter(Boolean)) {
       ring.map(place).filter(Boolean).forEach(([x, y], k) => (k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
       ctx.closePath();
     }

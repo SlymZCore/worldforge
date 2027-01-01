@@ -736,7 +736,7 @@ input[type="range"] {
 /* Sketch of a world */
 .sketch-dialog {
   /* The whole map stays in sight, between the bars */
-  --map-width: min(96vw - 34px, (94vh - 196px) * 2);
+  --map-width: min(96vw - 34px, (94vh - 312px) * 2);
   width: calc(var(--map-width) + 34px);
   min-width: min(700px, 96vw);
   max-height: 96vh;
@@ -757,6 +757,22 @@ input[type="range"] {
 .sketch-group {
   display: flex;
   gap: 4px;
+}
+
+.sketch-biomes {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  padding-top: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.sketch-biomes .sketch-group {
+  flex-wrap: wrap;
+}
+
+.sketch-biomes .swatch {
+  padding: 3px 7px;
 }
 
 .swatch {

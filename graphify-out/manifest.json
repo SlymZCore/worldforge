@@ -18,9 +18,9 @@
     "semantic_hash": ""
   },
   "crates/world-app/src/main.rs": {
-    "mtime": 1798708188.7563677,
-    "seen": 1798709038.7251635,
-    "ast_hash": "ec0a33607ced3d39dba8c1051bbb80c4",
+    "mtime": 1798779923.8493826,
+    "seen": 1798779938.433827,
+    "ast_hash": "9911b7970760e531c76eff97f1ec85d3",
     "semantic_hash": ""
   },
   "crates/world-core/Cargo.toml": {
@@ -30,9 +30,9 @@
     "semantic_hash": ""
   },
   "crates/world-core/src/lib.rs": {
-    "mtime": 1798705911.6477058,
-    "seen": 1798709038.7251635,
-    "ast_hash": "a6bd97b18430898e0644d3e39b217974",
+    "mtime": 1798779923.930379,
+    "seen": 1798779938.433827,
+    "ast_hash": "3a9e15b09028e000b1c9898ee47d9d10",
     "semantic_hash": ""
   },
   "crates/world-core/src/math.rs": {
@@ -42,15 +42,15 @@
     "semantic_hash": ""
   },
   "crates/world-core/src/noise.rs": {
-    "mtime": 1798535589.1592915,
-    "seen": 1798537202.4628878,
-    "ast_hash": "43c1adee661abe2ec8e2741879446335",
+    "mtime": 1798779923.9763794,
+    "seen": 1798779938.433827,
+    "ast_hash": "d0442d714daf4873ba8d156872acddf4",
     "semantic_hash": ""
   },
   "crates/world-core/src/noise_simd.rs": {
-    "mtime": 1798526814.5757997,
-    "seen": 1798526879.9958398,
-    "ast_hash": "01702535f4058e28cf25bf77b22f9a8b",
+    "mtime": 1798779924.0183902,
+    "seen": 1798779938.433827,
+    "ast_hash": "fbcf01c6156985e806e9edc7bfb3b0b6",
     "semantic_hash": ""
   },
   "crates/world-core/src/params.rs": {
@@ -72,9 +72,9 @@
     "semantic_hash": ""
   },
   "crates/world-core/src/sphere.rs": {
-    "mtime": 1798687163.6643107,
-    "seen": 1798696014.9151294,
-    "ast_hash": "846793ba91d3adf1941a9f67264d7d93",
+    "mtime": 1798779924.1014378,
+    "seen": 1798779938.433827,
+    "ast_hash": "a6da8e212078632033221667af7702f4",
     "semantic_hash": ""
   },
   "crates/world-core/src/state.rs": {
@@ -90,9 +90,9 @@
     "semantic_hash": ""
   },
   "crates/world-core/src/surface.rs": {
-    "mtime": 1798526814.5702984,
-    "seen": 1798526879.9958398,
-    "ast_hash": "c2f5195725c2f125174fddcbbbad4fc1",
+    "mtime": 1798779924.1434443,
+    "seen": 1798779938.433827,
+    "ast_hash": "06933f2cf365be6a6010cae18b26b399",
     "semantic_hash": ""
   },
   "crates/world-render/Cargo.toml": {
@@ -132,15 +132,15 @@
     "semantic_hash": ""
   },
   "crates/world-render/src/lib.rs": {
-    "mtime": 1798669800.9265163,
-    "seen": 1798669821.2481308,
-    "ast_hash": "73c76247f647d6f54bef7095a1502d73",
+    "mtime": 1798779924.2669828,
+    "seen": 1798779938.433827,
+    "ast_hash": "5f59c2d5aa960b51b3aeac4861a6720a",
     "semantic_hash": ""
   },
   "crates/world-render/src/lod.rs": {
-    "mtime": 1798708074.4225698,
-    "seen": 1798709038.7251635,
-    "ast_hash": "6124a59ecf5976f7ca8b5a706512a6ec",
+    "mtime": 1798734786.262204,
+    "seen": 1798734937.7586298,
+    "ast_hash": "76196b64109de155648e9396912b2665",
     "semantic_hash": ""
   },
   "crates/world-render/src/micro.rs": {
@@ -156,9 +156,9 @@
     "semantic_hash": ""
   },
   "crates/world-render/src/satellite.rs": {
-    "mtime": 1798706179.5060513,
-    "seen": 1798709038.7251635,
-    "ast_hash": "4086d4c7a33b6044a0f53420ead2e9f5",
+    "mtime": 1798734786.5251667,
+    "seen": 1798734937.7586298,
+    "ast_hash": "4b96f22b1134e4669b159f7322296851",
     "semantic_hash": ""
   },
   "crates/world-render/src/section.rs": {
@@ -174,15 +174,15 @@
     "semantic_hash": ""
   },
   "crates/world-render/src/terrain.rs": {
-    "mtime": 1798706203.772969,
-    "seen": 1798709038.7251635,
-    "ast_hash": "fd5a623d7d70b3e45f6b1b0a8819d95c",
+    "mtime": 1798764514.8387415,
+    "seen": 1798764521.5084362,
+    "ast_hash": "f4d086919675ce798fe540ef3493fc02",
     "semantic_hash": ""
   },
   "crates/world-render/src/volcanoes.rs": {
-    "mtime": 1798706179.5035484,
-    "seen": 1798709038.7251635,
-    "ast_hash": "36d3304d1d3630bb31be36306f02f746",
+    "mtime": 1798779924.3099823,
+    "seen": 1798779938.433827,
+    "ast_hash": "4677d7b357f92ddc61c39adf791aa993",
     "semantic_hash": ""
   },
   "crates/world-render/src/woods.rs": {
@@ -198,15 +198,15 @@
     "semantic_hash": ""
   },
   "crates/world-sim/src/atmosphere.rs": {
-    "mtime": 1798526814.5972962,
-    "seen": 1798526879.9958398,
-    "ast_hash": "cafe629e8b99683844194b416e38b4dc",
+    "mtime": 1798779924.3510227,
+    "seen": 1798779938.433827,
+    "ast_hash": "d5749a86c3a25556098f90c0fd9a74c6",
     "semantic_hash": ""
   },
   "crates/world-sim/src/erosion.rs": {
-    "mtime": 1798692489.1202981,
-    "seen": 1798696014.9151294,
-    "ast_hash": "78c869e658313099036673c35eb9af3c",
+    "mtime": 1798779924.473524,
+    "seen": 1798779938.433827,
+    "ast_hash": "bd3708c2dc1c47445142f63e73e5f28f",
     "semantic_hash": ""
   },
   "crates/world-sim/src/faults.rs": {
@@ -216,51 +216,51 @@
     "semantic_hash": ""
   },
   "crates/world-sim/src/geology.rs": {
-    "mtime": 1798685833.840758,
-    "seen": 1798696014.9151294,
-    "ast_hash": "b00de4ed9860b13676cef1494fa19f8e",
+    "mtime": 1798779924.5150516,
+    "seen": 1798779938.433827,
+    "ast_hash": "06bf1dfc26e7cea309c48dc454b656f5",
     "semantic_hash": ""
   },
   "crates/world-sim/src/lakes.rs": {
-    "mtime": 1798685834.0032978,
-    "seen": 1798696014.9151294,
-    "ast_hash": "8597c37b6f1537b75aed28517a00d236",
+    "mtime": 1798779924.5600667,
+    "seen": 1798779938.433827,
+    "ast_hash": "2286bea5e7ddb7a6fba5fc50789d80f3",
     "semantic_hash": ""
   },
   "crates/world-sim/src/lib.rs": {
-    "mtime": 1798706725.031932,
-    "seen": 1798709038.7251635,
-    "ast_hash": "739718f05e8f6eea67ce2def838a2c82",
+    "mtime": 1798779924.6040776,
+    "seen": 1798779938.433827,
+    "ast_hash": "63ddee33bf46ff872d22fa7488432d57",
     "semantic_hash": ""
   },
   "crates/world-sim/src/mouths.rs": {
-    "mtime": 1798707909.1933136,
-    "seen": 1798709038.7251635,
-    "ast_hash": "d316eb5752942f91125724ea0493dea1",
+    "mtime": 1798779924.6440957,
+    "seen": 1798779938.433827,
+    "ast_hash": "a9e0c3e3895f77e9dfce51700052462c",
     "semantic_hash": ""
   },
   "crates/world-sim/src/ocean.rs": {
-    "mtime": 1798526814.600797,
-    "seen": 1798526879.9958398,
-    "ast_hash": "4c5f71750072995ef33a44cab2d9ec01",
+    "mtime": 1798779924.6871333,
+    "seen": 1798779938.433827,
+    "ast_hash": "5c1f6f0be0ff179766741deab09b5981",
     "semantic_hash": ""
   },
   "crates/world-sim/src/pipeline.rs": {
-    "mtime": 1798706203.7879882,
-    "seen": 1798709038.7251635,
-    "ast_hash": "537276392dc46d5c476b9be77a883112",
+    "mtime": 1798779924.7276435,
+    "seen": 1798779938.433827,
+    "ast_hash": "a667897f5a0f59c36c7dbdc11b6b45a1",
     "semantic_hash": ""
   },
   "crates/world-sim/src/rivers.rs": {
-    "mtime": 1798708188.7548676,
-    "seen": 1798709038.7251635,
-    "ast_hash": "4e268a3d315b98643584e4959aba053c",
+    "mtime": 1798779924.9011643,
+    "seen": 1798779938.433827,
+    "ast_hash": "0ce77def8de91bcd3e05b140ecbbd32d",
     "semantic_hash": ""
   },
   "crates/world-sim/src/stages.rs": {
-    "mtime": 1798707800.5462387,
-    "seen": 1798709038.7251635,
-    "ast_hash": "61eb3f07769dc7ac29a32a31b3bf3625",
+    "mtime": 1798779924.9461663,
+    "seen": 1798779938.433827,
+    "ast_hash": "f77fa1894f87ef73b9acc4284392a235",
     "semantic_hash": ""
   },
   "crates/world-sim/src/streams.rs": {
@@ -270,15 +270,15 @@
     "semantic_hash": ""
   },
   "crates/world-sim/src/surface.rs": {
-    "mtime": 1798562510.8839166,
-    "seen": 1798562520.219939,
-    "ast_hash": "245fd32fe65be0e6d51bdfd4af00fa7f",
+    "mtime": 1798779925.0052116,
+    "seen": 1798779938.433827,
+    "ast_hash": "faa8b103148bea581c19f147bf0791f4",
     "semantic_hash": ""
   },
   "crates/world-sim/src/tectonics.rs": {
-    "mtime": 1798690824.9466846,
-    "seen": 1798696014.9151294,
-    "ast_hash": "7eaa08d2c6d1d2cb32416ce5cc918cff",
+    "mtime": 1798779925.0907712,
+    "seen": 1798779938.433827,
+    "ast_hash": "4108cc8133e1e6342f18e340d0bfc248",
     "semantic_hash": ""
   },
   "crates/world-sim/src/volcanism.rs": {
@@ -336,9 +336,9 @@
     "semantic_hash": ""
   },
   "static/app.js": {
-    "mtime": 1798708188.7573695,
-    "seen": 1798709038.7251635,
-    "ast_hash": "07f961ded1637e9e74c151ffc5ecd4ec",
+    "mtime": 1798764515.3030388,
+    "seen": 1798764521.5084362,
+    "ast_hash": "43f80634f50dada22d2e09df014469e2",
     "semantic_hash": ""
   },
   "static/geology.js": {
@@ -354,15 +354,15 @@
     "semantic_hash": ""
   },
   "static/style.css": {
-    "mtime": 1798706575.2536235,
-    "seen": 1798709038.7251635,
-    "ast_hash": "46cfebbcd886b14a8e49a2f51c998d13",
+    "mtime": 1798730613.724887,
+    "seen": 1798734937.7586298,
+    "ast_hash": "0950c1657f719733c1160b09d5c3b95c",
     "semantic_hash": ""
   },
   "static/trees.js": {
-    "mtime": 1798576562.224594,
-    "seen": 1798576877.1661124,
-    "ast_hash": "77fc3841daf25abae02e34e647e81faf",
+    "mtime": 1798757774.920807,
+    "seen": 1798758044.7535214,
+    "ast_hash": "cde904d2bf96885d81dd628086f99448",
     "semantic_hash": ""
   },
   "CLAUDE.md": {
@@ -378,9 +378,9 @@
     "semantic_hash": ""
   },
   "static/index.html": {
-    "mtime": 1798726658.65866,
-    "seen": 1798726809.9989488,
-    "ast_hash": "51cef915dfa2aaf672e19036e368e85e",
+    "mtime": 1798755538.9546974,
+    "seen": 1798755936.82757,
+    "ast_hash": "9a53795d2754a357de4c4e248404334e",
     "semantic_hash": ""
   },
   "crates/world-app/build.rs": {
@@ -396,9 +396,9 @@
     "semantic_hash": ""
   },
   "crates/world-app/src/assets.rs": {
-    "mtime": 1798706033.8852942,
-    "seen": 1798709038.7251635,
-    "ast_hash": "d9ec5d46295344d4854f9831367ae1e0",
+    "mtime": 1798755538.9557233,
+    "seen": 1798755936.82757,
+    "ast_hash": "92158cc488f557bca21b90bee75f497b",
     "semantic_hash": ""
   },
   "crates/world-app/src/window.rs": {
@@ -426,9 +426,9 @@
     "semantic_hash": ""
   },
   "crates/world-render/src/gpu.rs": {
-    "mtime": 1798706179.504048,
-    "seen": 1798709038.7251635,
-    "ast_hash": "6b3b5188caf96331ec6add93b3ff389f",
+    "mtime": 1798779924.2254825,
+    "seen": 1798779938.433827,
+    "ast_hash": "6e96ce9ca9e860632a06a34da24f7f4a",
     "semantic_hash": ""
   },
   "crates/world-render/src/kernel.rs": {
@@ -450,9 +450,9 @@
     "semantic_hash": ""
   },
   "crates/world-sim/src/continents.rs": {
-    "mtime": 1798526814.6097963,
-    "seen": 1798526879.9958398,
-    "ast_hash": "96c2511d6ab7c454667349890125836b",
+    "mtime": 1798779924.3920238,
+    "seen": 1798779938.433827,
+    "ast_hash": "67e6b90df580562e28a000af94bd811a",
     "semantic_hash": ""
   },
   "moodboard-roches.html": {
@@ -522,27 +522,27 @@
     "semantic_hash": ""
   },
   "crates/world-sim/src/pools.rs": {
-    "mtime": 1798692079.6361773,
-    "seen": 1798696014.9151294,
-    "ast_hash": "3b769114b8cf09b3f54eb497792ec09b",
+    "mtime": 1798779924.7701461,
+    "seen": 1798779938.433827,
+    "ast_hash": "14c98f9cbf3a3c246bcad20b09746922",
     "semantic_hash": ""
   },
   "crates/world-core/src/sketch.rs": {
-    "mtime": 1798691155.2803824,
-    "seen": 1798696014.9151294,
-    "ast_hash": "7eb0cf82c41813f60c02efa802428a3a",
+    "mtime": 1798779924.0609026,
+    "seen": 1798779938.433827,
+    "ast_hash": "3cffb941d3a473634b483ba05820e3df",
     "semantic_hash": ""
   },
   "crates/world-sim/src/drawing.rs": {
-    "mtime": 1798703123.80382,
-    "seen": 1798704764.05217,
-    "ast_hash": "72d3e97c334158b4dcde37557b500349",
+    "mtime": 1798779924.433024,
+    "seen": 1798779938.433827,
+    "ast_hash": "9d1139d4e7d51676cf251688b19b6bb7",
     "semantic_hash": ""
   },
   "static/sketch.js": {
-    "mtime": 1798726658.6576393,
-    "seen": 1798726809.9989488,
-    "ast_hash": "69648db1206188e60dfc1c160446528b",
+    "mtime": 1798730612.6977024,
+    "seen": 1798734937.7586298,
+    "ast_hash": "53d81d97f60f9a84dd466d72f4dfecab",
     "semantic_hash": ""
   },
   "crates/world-sim/src/archipelago.rs": {
@@ -564,15 +564,15 @@
     "semantic_hash": ""
   },
   "crates/world-sim/src/ranges.rs": {
-    "mtime": 1798682655.2558007,
-    "seen": 1798696014.9151294,
-    "ast_hash": "856c85108b38f89e573e4a2ffc0905e9",
+    "mtime": 1798779924.8111465,
+    "seen": 1798779938.433827,
+    "ast_hash": "c0a9a068e113fb59c2a1a2541adc6b2b",
     "semantic_hash": ""
   },
   "crates/world-sim/src/refine.rs": {
-    "mtime": 1798708188.6858287,
-    "seen": 1798709038.7251635,
-    "ast_hash": "64df3821f3fdcc8e1aad13887453d814",
+    "mtime": 1798779924.8516638,
+    "seen": 1798779938.433827,
+    "ast_hash": "3094d17fe3860c6d57973f2537035151",
     "semantic_hash": ""
   },
   "crates/world-sim/src/stop.rs": {
@@ -588,27 +588,63 @@
     "semantic_hash": ""
   },
   "crates/world-core/src/hand.rs": {
-    "mtime": 1798708188.7533684,
-    "seen": 1798709038.7251635,
-    "ast_hash": "162ee8fa015748bcaa17434fd4105009",
+    "mtime": 1798764514.692452,
+    "seen": 1798764521.5084362,
+    "ast_hash": "f48534cd705cb8f7c512defd66eff686",
     "semantic_hash": ""
   },
   "crates/world-sim/src/ponds.rs": {
-    "mtime": 1798708188.753868,
-    "seen": 1798709038.7251635,
-    "ast_hash": "197c4c742fd09b5d1c55c4e94a4b6b36",
+    "mtime": 1798727630.2283201,
+    "seen": 1798734937.7586298,
+    "ast_hash": "f313e23f8ca5f6096e97b035fc31a708",
     "semantic_hash": ""
   },
   "crates/world-sim/src/retouch.rs": {
-    "mtime": 1798709827.516212,
-    "seen": 1798710275.953519,
-    "ast_hash": "c1f1ab0ab888903db82cbd7080e153a0",
+    "mtime": 1798764515.1216881,
+    "seen": 1798764521.5084362,
+    "ast_hash": "2993a24f416336f5f9f2f655a9ae51d4",
     "semantic_hash": ""
   },
   "static/brush.js": {
-    "mtime": 1798726658.6576393,
-    "seen": 1798726809.9989488,
-    "ast_hash": "1eaedc848b1f536aa527dca1aa48b0f0",
+    "mtime": 1798764515.3512712,
+    "seen": 1798764521.5084362,
+    "ast_hash": "adb650464591b6c0a1a360a7120396ab",
+    "semantic_hash": ""
+  },
+  "crates/world-sim/src/painted.rs": {
+    "mtime": 1798730613.9638357,
+    "seen": 1798734937.7586298,
+    "ast_hash": "81543a60a41f27df5c052d18e340b692",
+    "semantic_hash": ""
+  },
+  "static/ruler.js": {
+    "mtime": 1798728742.7299476,
+    "seen": 1798734937.7586298,
+    "ast_hash": "6c54458477bde96f10edf7ceff01991a",
+    "semantic_hash": ""
+  },
+  "static/treegen.js": {
+    "mtime": 1798757774.9503758,
+    "seen": 1798758044.7535214,
+    "ast_hash": "5466a2aee095ee36e8a302286f1452e8",
+    "semantic_hash": ""
+  },
+  "crates/world-core/src/lanes.rs": {
+    "mtime": 1798779923.8898785,
+    "seen": 1798779938.433827,
+    "ast_hash": "5498c67c1e408c9ebdeda8488d6b03fa",
+    "semantic_hash": ""
+  },
+  "crates/world-render/src/blocks.rs": {
+    "mtime": 1798779924.184477,
+    "seen": 1798779938.433827,
+    "ast_hash": "4215e44844e847598a27cf12195bfc53",
+    "semantic_hash": ""
+  },
+  "crates/world-sim/src/sweeps.rs": {
+    "mtime": 1798779925.049227,
+    "seen": 1798779938.433827,
+    "ast_hash": "9d64e01b96d934dbba400fc4cb335b54",
     "semantic_hash": ""
   }
 }

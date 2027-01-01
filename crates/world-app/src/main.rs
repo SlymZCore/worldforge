@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use world_core::math::Vec3;
 use world_core::{Permafrost, Rock, Stroke, WorldParams, WorldSeed};
+use world_render::blocks::Making;
 use world_render::lod::gpu::{self, Card, CardWorld};
 use world_render::section::{self, Under};
 use world_render::{
@@ -53,7 +54,7 @@ struct App {
     /// The single one, of low priority, used instead during a generation, which would otherwise take 30% longer.
     quiet_tile_pool: rayon::ThreadPool,
     /// The graphics card, once ready to draw tiles
-    card: OnceLock<Arc<Card>>,
+    card: Arc<OnceLock<Arc<Card>>>,
     /// Generations running or waiting, except those that refine a draft: any other world goes before these.
     generating: AtomicUsize,
     /// Whether the one that runs refines a draft.
@@ -81,7 +82,7 @@ struct AppState {
 }
 
 impl App {
-    fn new(pipeline: WorldPipeline, snapshot: Arc<WorldSnapshot>, draft: bool, windowed: bool) -> Self {
+    fn new(mut pipeline: WorldPipeline, snapshot: Arc<WorldSnapshot>, draft: bool, windowed: bool) -> Self {
         // 0 = one thread per processor
         let tile_pool = |threads: usize| {
             rayon::ThreadPoolBuilder::new()
@@ -97,6 +98,9 @@ impl App {
                 .build()
                 .expect("tile threads")
         };
+        let card: Arc<OnceLock<Arc<Card>>> = Arc::default();
+        let there = Arc::clone(&card);
+        pipeline.ready = Some(Box::new(move |parts| if let Some(card) = there.get() { card.send_ahead(parts) }));
         Self {
             stopper: pipeline.stopper.clone(),
             pipeline: Mutex::new(pipeline),
@@ -118,14 +122,15 @@ impl App {
             refining: AtomicBool::new(false),
             editing: Mutex::new(()),
             windowed,
-            card: OnceLock::new(),
+            card,
         }
     }
 
-    /// Copies a world to the graphics card, if there is one that can draw.
-    fn send(&self, snapshot: &WorldSnapshot, terrain: &Terrain) -> Option<Arc<CardWorld>> {
+    /// Copies a world to the graphics card, if there is one that can draw. `former` is the same world before the last stroke.
+    fn send(&self, snapshot: &WorldSnapshot, terrain: &Terrain, former: Option<&CardWorld>) -> Option<Arc<CardWorld>> {
         let card = self.card.get()?;
-        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(CardWorld::new(card, snapshot, terrain)))).ok()?;
+        let send = || former.map_or_else(|| CardWorld::new(card, snapshot, terrain), |w| w.again(snapshot, terrain));
+        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Arc::new(send()))).ok()?;
         gpu::lend(terrain, &sent);
         Some(sent)
     }
@@ -188,7 +193,7 @@ impl App {
                         }
                         (Arc::clone(&s.snapshot), Arc::clone(&s.terrain), s.version)
                     };
-                    let on_card = self.send(&snapshot, &terrain);
+                    let on_card = self.send(&snapshot, &terrain, None);
                     let mut s = self.state.lock().unwrap();
                     if s.version == version {
                         s.on_card = on_card;
@@ -707,19 +712,19 @@ fn handle_request(mut req: Request, app: &App) {
             let wanted = query.get("ver").and_then(|s| s.parse().ok());
             // Nobody else changes the world meanwhile.
             let _turn = app.editing.lock().unwrap_or_else(|e| e.into_inner());
-            let (old, terrain) = {
+            let (old, terrain, former) = {
                 let s = state.lock().unwrap();
                 if wanted != Some(s.version) {
                     drop(s);
                     send_error(req, 409, "Un autre monde vient d'être généré : réessaie quand il est affiché.");
                     return;
                 }
-                (Arc::clone(&s.snapshot), Arc::clone(&s.terrain))
+                (Arc::clone(&s.snapshot), Arc::clone(&s.terrain), s.on_card.clone())
             };
             let snap = Arc::new(old.with_edits(edits));
             app.keep(&snap);
             let terrain = Arc::new(terrain.again());
-            let on_card = app.send(&snap, &terrain);
+            let on_card = app.send(&snap, &terrain, former.as_deref());
             let mut guard = state.lock().unwrap();
             guard.draft = snap.water_is_late() || snap.is_draft();
             let former = (std::mem::replace(&mut guard.on_card, on_card), std::mem::replace(&mut guard.terrain, terrain));
@@ -771,10 +776,16 @@ fn handle_request(mut req: Request, app: &App) {
                     return;
                 }
             }
+            let making = Making::new();
             let made = catch_unwind(AssertUnwindSafe(|| if quick { pipeline.draft(params) } else { (pipeline.generate(params), false) }));
+            drop(making);
             app.refining.store(false, Ordering::SeqCst);
             if refined.is_none() {
                 app.generating.fetch_sub(1, Ordering::SeqCst);
+            }
+            let forget = || app.card.get().into_iter().for_each(|card| card.forget());
+            if made.is_err() {
+                forget();
             }
             let (snap, draft) = match made {
                 Ok((snap, draft)) => (Arc::new(snap), draft),
@@ -784,8 +795,9 @@ fn handle_request(mut req: Request, app: &App) {
                 }
                 Err(_) => {
                     // Its caches may be half made.
+                    let ready = pipeline.ready.take();
                     *pipeline = WorldPipeline::new();
-                    pipeline.stopper = app.stopper.clone();
+                    (pipeline.stopper, pipeline.ready) = (app.stopper.clone(), ready);
                     send_error(req, 500, "La simulation s'est arrêtée sur une erreur.");
                     return;
                 }
@@ -793,12 +805,13 @@ fn handle_request(mut req: Request, app: &App) {
             // Strokes painted meanwhile are not in this world; the next ones wait until it is there.
             let _turn = app.editing.lock().unwrap_or_else(|e| e.into_inner());
             if refined.is_some_and(|v| state.lock().unwrap().version != v) {
+                forget();
                 send_error(req, 409, "Another world is wanted");
                 return;
             }
             app.keep(&snap);
             let terrain = Arc::new(Terrain::new(&snap));
-            let on_card = app.send(&snap, &terrain).or_else(|| {
+            let on_card = app.send(&snap, &terrain, None).or_else(|| {
                 // A world on cells of 10 km takes 6 GB of the card: two of them may not fit. The tiles that are being
                 // drawn hold the former one a little longer.
                 let old = state.lock().unwrap().on_card.take()?;
@@ -809,12 +822,10 @@ fn handle_request(mut req: Request, app: &App) {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 drop(old);
-                app.send(&snap, &terrain)
+                app.send(&snap, &terrain, None)
             });
             let mut guard = state.lock().unwrap();
-            guard.terrain = terrain;
-            let old = std::mem::replace(&mut guard.on_card, on_card);
-            guard.snapshot = snap;
+            let old = (std::mem::replace(&mut guard.on_card, on_card), std::mem::replace(&mut guard.terrain, terrain), std::mem::replace(&mut guard.snapshot, snap));
             guard.extremes = Arc::default();
             guard.draft = draft;
             guard.version += 1;
@@ -826,7 +837,8 @@ fn handle_request(mut req: Request, app: &App) {
             };
             send_json(req, &payload);
             drop(guard);
-            drop(old);
+            // Giving back the memory of a fine world takes a while: nobody waits for it.
+            std::thread::spawn(move || drop(old));
         }
         (Method::Get, "/api/tile") => {
             let face: u8 = query.get("face").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -1209,6 +1221,8 @@ fn last_world(dir: &Path, pipeline: &mut WorldPipeline) -> Option<(WorldSnapshot
 
 fn main() {
     let opening = window::start();
+    // The mesh of 10 km cells is the same for all worlds: the first one need not wait for it.
+    std::thread::spawn(|| { world_sim::refine::fine_mesh(); });
     let windowed = opening.is_some();
     let mut pipeline = WorldPipeline::new();
     let last = if windowed { last_world(&saves_dir(), &mut pipeline) } else { None };
@@ -1361,7 +1375,8 @@ mod tests {
         let Some(card) = card() else { return };
         let world = WorldPipeline::new().generate(WorldParams::default());
         let tiles = [(2u8, 0u8, 0u32, 0u32), (4, 3, 2, 2), (0, 6, 0, 25), (2, 9, 98, 196), (1, 10, 440, 440), (4, 9, 362, 424), (2, 14, 3155, 6295), (2, 16, 12620, 25180)];
-        same_tiles(&card, &world, &Terrain::new(&world), &tiles);
+        let terrain = Terrain::new(&world);
+        same_tiles(&CardWorld::new(&card, &world, &terrain), &world, &terrain, &tiles);
     }
 
     /// The same under the brush, before & after rivers have followed it.
@@ -1369,6 +1384,8 @@ mod tests {
     fn the_card_draws_what_was_changed_by_hand() {
         let Some(card) = card() else { return };
         let mut pipeline = WorldPipeline::new();
+        let ahead = Arc::clone(&card);
+        pipeline.ready = Some(Box::new(move |parts| ahead.send_ahead(parts)));
         let mut params = WorldParams::default();
         let world = pipeline.generate(params.clone());
         // Around the middle of 2/9/98/196, a land of the world of these tests
@@ -1384,9 +1401,15 @@ mod tests {
         let tiles = [at(6), at(9), at(11), at(14)];
         let late = world.with_edits(params.edits.clone());
         assert!(late.water_is_late());
-        same_tiles(&card, &late, &Terrain::new(&world).again(), &tiles);
+        // On a card that has already drawn the world as it was: its relief serves again.
+        let terrain = Terrain::new(&world);
+        let before = CardWorld::new(&card, &world, &terrain);
+        tiles.iter().for_each(|&(face, level, x, y)| assert!(before.tile(&world, &terrain, face, level, x, y, RenderLayer::Physical).is_some()));
+        let terrain = terrain.again();
+        same_tiles(&before.again(&late, &terrain), &late, &terrain, &tiles);
         let settled = pipeline.generate(params);
-        same_tiles(&card, &settled, &Terrain::new(&settled), &tiles);
+        let terrain = Terrain::new(&settled);
+        same_tiles(&CardWorld::new(&card, &settled, &terrain), &settled, &terrain, &tiles);
     }
 
     fn card() -> Option<Arc<Card>> {
@@ -1399,9 +1422,8 @@ mod tests {
         }
     }
 
-    fn same_tiles(card: &Arc<Card>, world: &WorldSnapshot, terrain: &Terrain, tiles: &[(u8, u8, u32, u32)]) {
+    fn same_tiles(on_card: &CardWorld, world: &WorldSnapshot, terrain: &Terrain, tiles: &[(u8, u8, u32, u32)]) {
         let own = terrain.again();
-        let on_card = CardWorld::new(card, world, terrain);
         for &(face, level, x, y) in tiles {
             for layer in [RenderLayer::Physical, RenderLayer::Biomes] {
                 let theirs = on_card.tile(world, terrain, face, level, x, y, layer).expect("drawn by the card");
